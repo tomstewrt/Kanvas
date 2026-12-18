@@ -5133,6 +5133,11 @@ class OverseerProxyTests(ServerBase):
                 self.wfile.write(b'{"queued": true}')
 
             def do_GET(self):
+                if self.path == "/needs-you":
+                    got.append(self.path)
+                    self.send_response(200)
+                    self.end_headers()
+                    return self.wfile.write(b'{"items": []}')
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -5153,6 +5158,20 @@ class OverseerProxyTests(ServerBase):
         port = self.server.overseer.port
         self.assertEqual(self.got, [("/chat", f"127.0.0.1:{port}", "application/json", b'{"text": "hello"}')])
 
+    def test_needs_you_answers_and_overturns_pass_through_to_the_sidecar(self):
+        status, _, body = self.request("GET", "/api/overseer/needs-you")
+        self.assertEqual((status, json.loads(body)), (200, {"items": []}))
+        json_type = {"Content-Type": "application/json"}
+        self.assertEqual(self.request("POST", "/api/overseer/needs-you/3", b'{"answer": "yes"}', json_type)[0], 200)
+        self.assertEqual(self.request("POST", "/api/overseer/overturn", b'{"task": "KV-1"}', json_type)[0], 200)
+        self.assertEqual(self.got[0], "/needs-you")
+        self.assertEqual([g[0] for g in self.got[1:]], ["/needs-you/3", "/overturn"])
+
+    def test_only_a_numbered_item_takes_an_answer(self):
+        status, _, _ = self.request("POST", "/api/overseer/needs-you/x", b'{"answer": "yes"}', {"Content-Type": "application/json"})
+        self.assertEqual(status, 404)
+        self.assertEqual(self.got, [])
+
     def test_chat_needs_json(self):
         status, _, _ = self.request("POST", "/api/overseer/chat", b"text=hello", {"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(status, 415)
@@ -5172,6 +5191,8 @@ class OverseerProxyTests(ServerBase):
         # A phone, a tailnet peer or `tailscale serve` must not steer an agent that runs on this computer.
         forwarded = {"Content-Type": "application/json", "X-Forwarded-For": "100.64.0.9"}
         self.assertEqual(self.request("POST", "/api/overseer/chat", b'{"text": "hi"}', forwarded)[0], 403)
+        self.assertEqual(self.request("POST", "/api/overseer/needs-you/1", b'{"answer": "yes"}', forwarded)[0], 403)
+        self.assertEqual(self.request("GET", "/api/overseer/needs-you", headers={"X-Forwarded-For": "100.64.0.9"})[0], 403)
         self.assertEqual(self.request("GET", "/api/overseer/stream", headers={"X-Forwarded-For": "100.64.0.9"})[0], 403)
         self.assertEqual(self.got, [])
 
@@ -5263,6 +5284,13 @@ class OverseerSupervisorTests(unittest.TestCase):
         a, b = os.path.join(self.dir, "a", "kanvas.json"), os.path.join(self.dir, "b", "kanvas.json")
         self.assertNotEqual(kanvas.overseer_state(a), kanvas.overseer_state(b))
         self.assertEqual(kanvas.overseer_state(a), kanvas.overseer_state(a))
+
+    def test_each_board_keeps_its_own_needs_you_queue_apart_from_its_conversation(self):
+        a, b = os.path.join(self.dir, "a", "kanvas.json"), os.path.join(self.dir, "b", "kanvas.json")
+        self.assertNotEqual(kanvas.overseer_needs_you(a), kanvas.overseer_needs_you(b))
+        # Dropping a conversation that cannot be resumed must not drop the human's queue with it.
+        self.assertNotEqual(kanvas.overseer_needs_you(a), kanvas.overseer_state(a))
+        self.assertEqual(os.path.dirname(kanvas.overseer_needs_you(a)), os.path.dirname(kanvas.overseer_state(a)))
 
     def test_another_board_does_not_resume_this_conversation(self):
         with open(os.path.join(self.dir, "overseer.json"), "w") as f:

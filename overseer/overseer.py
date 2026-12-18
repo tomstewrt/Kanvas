@@ -7,10 +7,12 @@
 Run:  uv run overseer/overseer.py [--board PATH] [--port 8788]
 Then open http://127.0.0.1:8788/ for the chat. Set OVERSEER_HUMAN_DM to the Slack channel id of your DM with
 the overseer: the one place it may post without asking; every other Slack send waits in Needs you. Board changes wake the session; tool calls that are the
-human's (see gates.py) are refused and land in Needs you instead.
+human's (see gates.py) and permission asks wait in the saved Needs-you queue (needs.py): GET /needs-you lists it,
+POST /needs-you/<id> {"answer": "yes"|"no", "reason"} answers an item, and POST /overturn {"task", "reason"}
+overturns a decision the overseer made on its own.
 
 A sidecar, not part of kanvas.py: kanvas.py stays standard-library only, and the SDK needs Python 3.10+.
-shortcut: SSE fan-out and Needs you live in memory; persist them before the build.
+shortcut: SSE fan-out lives in memory; a page opened later misses earlier events.
 """
 
 import argparse
@@ -27,6 +29,7 @@ from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKCli
                               PermissionResultDeny, ResultMessage, SystemMessage, TextBlock, ToolUseBlock)
 
 import gates
+import needs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.join(os.path.dirname(HERE), "skill", "manager", "SKILL.md")
@@ -34,7 +37,9 @@ POLL = 2  # seconds between board checks
 ME = "overseer"  # signs its kanvas notes, so its own writes do not wake it
 
 subscribers = []  # one queue.Queue per open /stream
-needs_you = []    # {"at", "tool", "input", "why"}
+needs_you = None  # the saved needs.Queue, opened in main()
+said = {"last": ""}  # the overseer's latest words, the reason a call it then makes is shown with
+mine_withdrawn = set()  # task IDs the overseer withdrew itself, whose removal must not wake it
 spend = {"day": time.strftime("%Y-%m-%d"), "usd": 0.0, "turns": 0}
 
 
@@ -45,27 +50,43 @@ def publish(kind, **data):
         q.put(line)
 
 
+def hold(tool, inp, why):
+    """Queues a call for the human and says what the overseer should do meanwhile. The call is refused now rather
+    than awaited, so the overseer keeps working, and a Yes given after a restart still lets it run."""
+    lines = said["last"].strip().splitlines()
+    reason = (tool == "Bash" and inp.get("description")) or (lines[-1][:200] if lines else why)
+    item, new = needs_you.add(tool, inp, why, reason)
+    if new:
+        publish("needs_you", **item)
+    return (f"This is the human's call ({why}). It waits in their Needs-you queue as item {item['id']}; carry on with "
+            "other work. You will get a message with their answer: on Yes, make exactly this call again.")
+
+
 async def gate_hook(input_data, tool_use_id, context):
     """PreToolUse: runs for every tool call, whatever the permission mode, so nothing skips the Needs-you gates."""
-    why = gates.needs_you(input_data["tool_name"], input_data.get("tool_input") or {}, os.environ.get("OVERSEER_HUMAN_DM"))
+    tool, inp = input_data["tool_name"], input_data.get("tool_input") or {}
+    if needs_you.take(tool, inp):  # the human said Yes to this very call
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                       "permissionDecisionReason": "The human said Yes in Needs you."}}
+    mine_withdrawn.update(gates.withdrawn(tool, inp))
+    why = gates.needs_you(tool, inp, os.environ.get("OVERSEER_HUMAN_DM"))
     if not why:
         return {}
-    item = {"at": time.strftime("%H:%M:%S"), "tool": input_data["tool_name"],
-            "input": input_data.get("tool_input"), "why": why}
-    needs_you.append(item)
-    publish("needs_you", **item)
-    return {"hookSpecificOutput": {
-        "hookEventName": "PreToolUse", "permissionDecision": "deny",
-        "permissionDecisionReason": f"This is the human's call ({why}). It is now in their Needs-you queue; carry on with other work."}}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": hold(tool, inp, why)}}
 
 
 async def ask_tom(tool, inp, context):
-    """A permission rule said "ask" and no one sits at a terminal: the ask goes to Needs you instead of hanging.
-    shortcut: denies at once; the build should hold the call until the human answers in the board."""
-    item = {"at": time.strftime("%H:%M:%S"), "tool": tool, "input": inp, "why": "permission ask: " + (context.title or tool)}
-    needs_you.append(item)
-    publish("needs_you", **item)
-    return PermissionResultDeny(message="The human must approve this; it is in their Needs-you queue. Carry on with other work.")
+    """A permission rule said "ask" and no one sits at a terminal: the ask waits in Needs you instead of hanging."""
+    return PermissionResultDeny(message=hold(tool, inp, "permission ask: " + (getattr(context, "title", None) or tool)))
+
+
+def answer_message(item):
+    what = f"item {item['id']} ({item['why']}: {item['tool']} {json.dumps(item['input'], ensure_ascii=False)[:300]})"
+    if item["status"] == needs.APPROVED:
+        return f"Needs you: the human said Yes to {what}. Make exactly that call again now." + (
+            f" They added: {item['answer']}" if item.get("answer") else "")
+    return f"Needs you: the human said No to {what}. Do not make it. Their reason: {item.get('answer') or 'none given'}"
 
 
 def options(board_dir, budget, settings=None, resume=None):
@@ -111,6 +132,7 @@ async def turn(client, text):
         elif isinstance(msg, AssistantMessage):
             for b in msg.content:
                 if isinstance(b, TextBlock):
+                    said["last"] = b.text
                     publish("text", text=b.text)
                 elif isinstance(b, ToolUseBlock):
                     publish("tool", name=b.name, input=b.input)
@@ -146,7 +168,8 @@ async def watch_board(board_path, inbox):
             new = load()
         except (OSError, ValueError):
             continue  # moved away or caught mid-write; the next tick reads it
-        mtime, events = m, gates.board_events(old, new, me=ME)
+        mtime, events = m, gates.board_events(old, new, me=ME, withdrawn=mine_withdrawn)
+        mine_withdrawn.intersection_update(t["id"] for t in new.get("tasks", []))  # removed now; an ID can come back
         old = new
         if events:
             await inbox.put("Board events:\n" + "\n".join(f"- {e}" for e in events))
@@ -196,7 +219,7 @@ def http_handler(loop, inbox, port):
                 self.end_headers()
                 return self.wfile.write(PAGE)
             if self.path == "/needs-you":
-                return self._json({"items": needs_you, "spend": spend})
+                return self._json({"items": needs_you.items(), "spend": spend})
             if self.path == "/stream":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -219,23 +242,51 @@ def http_handler(loop, inbox, port):
                 return
             self._json({"error": "Not found"}, 404)
 
+        def tell(self, text):
+            asyncio.run_coroutine_threadsafe(inbox.put(text), loop)
+
         def do_POST(self):
             # JSON only, so another site's form cannot post here without a CORS preflight.
             if not self._host_ok():
                 return
-            if self.path != "/chat" or not (self.headers.get("Content-Type") or "").startswith("application/json"):
-                return self._json({"error": "Expected JSON at /chat"}, 400)
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                return self._json({"error": "Expected JSON"}, 400)
             try:
                 length = int(self.headers.get("Content-Length") or 0)
                 if not 0 <= length <= 64 * 1024:
                     raise ValueError("bad length")
-                text = str(json.loads(self.rfile.read(length) or b"{}").get("text", "")).strip()
-            except (ValueError, AttributeError):
-                return self._json({"error": "Expected a JSON object with text, at most 64 KB"}, 400)
-            if not text:
-                return self._json({"error": "Empty message"}, 400)
-            asyncio.run_coroutine_threadsafe(inbox.put(text), loop)
-            self._json({"queued": True})
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("not an object")
+            except ValueError:
+                return self._json({"error": "Expected a JSON object, at most 64 KB"}, 400)
+            reason = str(body.get("reason") or "").strip()
+            if self.path == "/chat":
+                text = str(body.get("text", "")).strip()
+                if not text:
+                    return self._json({"error": "Empty message"}, 400)
+                self.tell(text)
+                return self._json({"queued": True})
+            if self.path.startswith("/needs-you/"):
+                if body.get("answer") not in ("yes", "no"):
+                    return self._json({"error": "Expected answer yes or no"}, 400)
+                try:
+                    item = needs_you.answer(int(self.path.split("/")[2]), body["answer"] == "yes", reason)
+                except (KeyError, ValueError) as e:
+                    return self._json({"error": f"No waiting item {e}" if isinstance(e, KeyError) else str(e)}, 409)
+                publish("needs_you_answer", **item)
+                self.tell(answer_message(item))
+                return self._json(item)
+            if self.path == "/overturn":
+                task = str(body.get("task") or "").strip()
+                if not task:
+                    return self._json({"error": "Expected the task whose decision to overturn"}, 400)
+                publish("overturn", task=task, text=reason)
+                self.tell(f"Needs you: the human overturns your decision on {task}. Undo it where you can, note on "
+                          f"the card what you changed, and do not decide it that way again. Their reason: "
+                          f"{reason or 'none given'}")
+                return self._json({"queued": True})
+            self._json({"error": "Not found"}, 404)
     return Handler
 
 
@@ -254,7 +305,11 @@ async def main():
     board_path = args.board or gates.kanvas.find_board(os.getcwd())
     if not board_path or not os.path.isfile(board_path):
         sys.exit("No kanvas.json found here or above; pass --board PATH.")
+    global needs_you
+    needs_you = needs.Queue(gates.kanvas.overseer_needs_you(board_path))
     inbox = asyncio.Queue()
+    for item in needs_you.approved():  # a Yes given while the sidecar was down, or before it could act
+        await inbox.put(answer_message(item))
     loop = asyncio.get_running_loop()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), http_handler(loop, inbox, args.port))
     threading.Thread(target=server.serve_forever, daemon=True).start()

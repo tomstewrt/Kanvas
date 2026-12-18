@@ -39,10 +39,21 @@ def needs_you(tool, inp, human_dm=None):
     return None
 
 
-def board_events(old, new, me=None):
+WITHDRAW = re.compile(r"\bkanvas\s+withdraw((?:\s+[A-Z][A-Z0-9]*-\d+)+)")
+
+
+def withdrawn(tool, inp):
+    """The task IDs a tool call of the overseer's withdraws, so their removal does not wake it."""
+    if tool != "Bash":
+        return set()
+    return {id for m in WITHDRAW.finditer(str(inp.get("command", ""))) for id in m.group(1).split()}
+
+
+def board_events(old, new, me=None, withdrawn=()):
     """What changed between two loads of the board, one line per change, for the overseer to react to.
     A task that gained a note signed `me` changed by the overseer's own hand, so it does not wake it. The overseer
-    passes -m to every state change, so its own moves always carry a note."""
+    passes -m to every state change, so its own moves always carry a note. A removal leaves no note, so the
+    overseer passes the IDs it withdrew itself as `withdrawn`."""
     before = {t["id"]: t for t in old.get("tasks", [])}
     after = {t["id"]: t for t in new.get("tasks", [])}
     events = []
@@ -59,5 +70,5 @@ def board_events(old, new, me=None):
         q = kanvas.open_question(t)
         if q and q != kanvas.open_question(was):
             events.append(f"{id} asks: {kanvas.question_text(q)}")
-    events += [f"{id} removed" for id in before if id not in after]
+    events += [f"{id} removed" for id in before if id not in after and id not in withdrawn]
     return events
