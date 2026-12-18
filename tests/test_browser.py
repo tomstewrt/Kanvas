@@ -393,7 +393,9 @@ class BrowserSmokeTests(unittest.TestCase):
         chip = "document.querySelector('[data-id=\"BE-03\"] a.link-chip')"
         self.until("the status on the chip", f"{chip}?.textContent === 'PR #42Draft3/5Approved'")
         self.assertEqual(self.page.js(f"[{chip}.href, {chip}.getAttribute('aria-label'), {chip}.querySelectorAll('.pr-mark svg').length]"),
-                         ["https://github.com/o/r/pull/42", "PR #42: Draft, CI failed, Greptile 3/5, approved", 3])
+                         ["https://github.com/o/r/pull/42", "PR #42: Draft, CI failed, Greptile 3/5, approved", 2])
+        logo = f"{chip}.querySelector('.pr-mark.greptile img.brand')"
+        self.until("Greptile's logo decoded", f"{logo}?.complete && {logo}.naturalWidth === 64")
         self.open_task("BE-03")
         self.until("the status in the panel", "document.querySelector('#panel a.link-chip .pr-mark.ci-failed') !== null")
         self.assertEqual(self.page.logged(), [])

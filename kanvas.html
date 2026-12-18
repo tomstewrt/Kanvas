@@ -256,6 +256,7 @@ a.link-chip:hover { text-decoration: underline; }
 .link-chips { display: inline-flex; gap: 4px; flex: none; }
 .link-chip .pr-mark { display: inline-flex; align-items: center; gap: 2px; margin-left: 5px; font-weight: 600; color: var(--muted); }
 .link-chip .pr-mark .icon svg { width: 11px; height: 11px; }
+.link-chip .pr-mark .icon img.brand { width: 12px; height: 12px; border-radius: 3px; display: block; }
 .pr-mark.ci-passed, .pr-mark.review-approved, .pr-mark.state-merged { color: var(--done); }
 .pr-mark.ci-failed, .pr-mark.review-changes, .pr-mark.state-closed { color: var(--danger); }
 .pr-mark.ci-pending { color: var(--yolo-mark); }
@@ -982,9 +983,18 @@ const escHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<"
 // A shortcut written with Ctrl, labelled for this keyboard: Apple's use Command (⌘), which the handlers accept as well.
 const keyLabel = (text) => /Mac|iPhone|iPad|iPod/.test(globalThis.navigator?.platform || "") ? text.replace(/\bCtrl\b/g, "⌘") : text;
 
+// Brand marks drawn as images, not strokes: Greptile's GitHub app avatar, 64px PNG.
+const IMAGE_ICONS = {
+  greptile: "data:image/png;base64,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",
+};
+
 function icon(name) {
   const span = document.createElement("span");
   span.className = "icon";
+  if (IMAGE_ICONS[name]) {
+    span.appendChild(h("img", { src: IMAGE_ICONS[name], alt: "", class: "brand" }));
+    return span;
+  }
   span.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ""}</svg>`;
   return span;
 }
@@ -1118,7 +1128,7 @@ function prMarks(s) {
   if (own(PR_STATES, s.state)) { marks.push({ kind: "state", value: s.state, text: PR_STATES[s.state] }); said.push(PR_STATES[s.state]); }
   if (own(PR_CI, s.ci)) { marks.push({ kind: "ci", value: s.ci, icon: PR_CI[s.ci][0] }); said.push(PR_CI[s.ci][1]); }
   if (Number.isInteger(s.greptile) && s.greptile >= 0 && s.greptile <= 5) {
-    marks.push({ kind: "greptile", value: String(s.greptile), icon: "spark", text: `${s.greptile}/5` });
+    marks.push({ kind: "greptile", value: String(s.greptile), icon: "greptile", text: `${s.greptile}/5` });
     said.push(`Greptile ${s.greptile}/5`);
   }
   if (own(PR_REVIEW, s.review)) {

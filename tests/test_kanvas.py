@@ -1226,7 +1226,7 @@ class TaskLinkTests(unittest.TestCase):
         self.assertEqual(pr["marks"], [
             {"kind": "state", "value": "draft", "text": "Draft"},
             {"kind": "ci", "value": "failed", "icon": "x"},
-            {"kind": "greptile", "value": "3", "icon": "spark", "text": "3/5"},
+            {"kind": "greptile", "value": "3", "icon": "greptile", "text": "3/5"},
             {"kind": "review", "value": "approved", "icon": "approved", "text": "Approved"},
         ])
         self.assertEqual(pr["summary"], "Draft, CI failed, Greptile 3/5, approved")
