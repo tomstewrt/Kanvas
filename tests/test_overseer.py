@@ -1,9 +1,12 @@
 """Tests for the overseer spike's pure parts: which tool calls wait for the human, and which board changes wake it.
 Run with: python -m unittest discover -s tests -v"""
 
+import json
 import os
 import sys
+import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "overseer"))
@@ -60,6 +63,42 @@ class NeedsYouGateTests(unittest.TestCase):
         self.assertIsNone(self.gated("Read", file_path="/x/kanvas.json"))
 
 
+class ToolsetTests(unittest.TestCase):
+    """The toolset bounds every tool but Bash, and MCP; the Needs-you regexes guard Bash."""
+
+    def test_tool_search_stays_or_every_mcp_schema_loads_up_front(self):
+        # Without ToolSearch the first turn loaded every MCP schema: $1.14 instead of $0.12.
+        self.assertIn("ToolSearch", gates.TOOLS)
+
+    def test_it_has_no_file_edit_tools(self):
+        for tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+            self.assertNotIn(tool, gates.TOOLS)
+
+    def test_only_slack_and_jira_connect_and_an_ask_rule_is_kept(self):
+        s = json.loads(gates.settings("Bash(date:*)"))
+        self.assertEqual(sorted(u["serverUrl"] for u in s["allowedMcpServers"]),
+                         ["https://*.atlassian.com/*", "https://*.slack.com/*"])
+        self.assertEqual(s["permissions"], {"ask": ["Bash(date:*)"]})
+        self.assertNotIn("permissions", json.loads(gates.settings()))
+
+    def test_the_session_gets_the_toolset_skill_and_allowlist(self):
+        # overseer.py needs the SDK (Python 3.10+, uv); a stand-in records the options it builds.
+        sdk = types.ModuleType("claude_agent_sdk")
+        for name in ("AssistantMessage", "ClaudeSDKClient", "PermissionResultDeny", "ResultMessage", "SystemMessage",
+                     "TextBlock", "ToolUseBlock"):
+            setattr(sdk, name, object)
+        sdk.HookMatcher = sdk.ClaudeAgentOptions = lambda **kw: kw
+        with mock.patch.dict(sys.modules, {"claude_agent_sdk": sdk}):
+            sys.modules.pop("overseer", None)
+            import overseer
+            o = overseer.options(ROOT, 1.0, ask_rule="Bash(date:*)", resume="s1")
+            sys.modules.pop("overseer", None)
+        self.assertEqual(o["tools"], gates.TOOLS)
+        self.assertEqual(o["skills"], ["kanvas"])
+        self.assertEqual(o["settings"], gates.settings("Bash(date:*)"))
+        self.assertEqual(o["resume"], "s1")
+
+
 class BoardEventTests(unittest.TestCase):
     def test_a_state_change_is_an_event(self):
         events = gates.board_events(board(task("A-1", "todo")), board(task("A-1", "doing")))
@@ -79,6 +118,12 @@ class BoardEventTests(unittest.TestCase):
         new = board(task("A-1", "doing", [mine]))
         self.assertEqual(gates.board_events(board(task("A-1", "todo")), new, me="overseer"), [])
         self.assertEqual(gates.board_events(board(task("A-1", "todo")), new), ["A-1 moved todo -> doing"])
+
+    def test_a_card_it_proposed_itself_does_not_wake_it(self):
+        mine = dict(task("A-2", "proposed"), by="overseer")
+        self.assertEqual(gates.board_events(board(), board(mine), me="overseer"), [])
+        self.assertEqual(gates.board_events(board(), board(dict(mine, by="agent")), me="overseer"),
+                         ["A-2 added as proposed"])
 
     def test_a_move_without_a_note_wakes_it_even_after_its_own_note(self):
         mine = {"by": "overseer", "text": "Started by the overseer"}

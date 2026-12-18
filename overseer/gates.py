@@ -1,5 +1,6 @@
 """The overseer's pure parts, standard library only: the Needs-you gate and the board events that wake it."""
 
+import json
 import os
 import re
 import sys
@@ -7,9 +8,25 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import kanvas  # noqa: E402
 
+# The overseer's whole toolset: it reads, and runs kanvas, gh and rex through Bash. No file-edit tools, but Bash can
+# still write: GATED_COMMANDS below is what guards it.
+# ToolSearch keeps MCP schemas deferred; without it every schema loads on the first turn.
+TOOLS = ["Bash", "Read", "Grep", "Glob", "Skill", "ToolSearch"]
+# Slack and Jira (claude.ai connectors, matched by URL); every other MCP server stays out.
+MCP_SERVER_URLS = ["https://*.slack.com/*", "https://*.atlassian.com/*"]
+
+
+def settings(ask_rule=None):
+    """The --settings JSON for the overseer's session: its MCP allowlist, plus a spike-only permissions.ask rule."""
+    s = {"allowedMcpServers": [{"serverUrl": u} for u in MCP_SERVER_URLS]}
+    if ask_rule:
+        s["permissions"] = {"ask": [ask_rule]}
+    return json.dumps(s)
+
+
 # Bash commands that stay the human's, whatever the permission rules allow.
-# shortcut: regexes are a best-effort guard against the overseer's own mistakes, not a sandbox; the build should
-# run it with a narrow toolset (KV-12) so these are a second line.
+# shortcut: regexes are a best-effort guard against the overseer's own mistakes, not a sandbox, and the only guard on
+# Bash; the toolset above bounds the other tools and MCP. Tokenise with shlex if they start to over-gate.
 BOARD = r"\S*kanvas\.json(?![\w.])"
 GATED_COMMANDS = [
     (re.compile(r"\bgh\b.*\bpr\s+merge\b|/pulls/\d+/merge\b|\bmergePullRequest\b"), "merging a PR"),
@@ -41,7 +58,7 @@ def needs_you(tool, inp, human_dm=None):
 
 def board_events(old, new, me=None):
     """What changed between two loads of the board, one line per change, for the overseer to react to.
-    A task that gained a note signed `me` changed by the overseer's own hand, so it does not wake it. The overseer
+    A task that gained a note signed `me`, or that `me` added, changed by the overseer's own hand, so it does not wake it. The overseer
     passes -m to every state change, so its own moves always carry a note."""
     before = {t["id"]: t for t in old.get("tasks", [])}
     after = {t["id"]: t for t in new.get("tasks", [])}
@@ -52,7 +69,8 @@ def board_events(old, new, me=None):
         if me and was and len(notes) > len(was.get("notes") or []) and notes[-1].get("by") == me:
             continue
         if was is None:
-            events.append(f"{id} added as {t['state']}")
+            if not (me and t.get("by") == me):
+                events.append(f"{id} added as {t['state']}")
             continue
         if was["state"] != t["state"]:
             events.append(f"{id} moved {was['state']} -> {t['state']}")
