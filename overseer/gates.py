@@ -63,6 +63,8 @@ def board_events(old, new, me=None, withdrawn=()):
     for id, t in after.items():
         was = before.get(id)
         notes = t.get("notes") or []
+        if was and was.get("pr") == t.get("pr"):  # PR events come from the lander, never from the overseer, so its own note does not hide them
+            events += [f"{id} {e}: {t.get('pr')}" for e in pr_events(was.get("pr_status"), t.get("pr_status"))]
         if me and was and len(notes) > len(was.get("notes") or []) and notes[-1].get("by") == me:
             continue
         if was is None:
@@ -74,4 +76,25 @@ def board_events(old, new, me=None, withdrawn=()):
         if q and q != kanvas.open_question(was):
             events.append(f"{id} asks: {kanvas.question_text(q)}")
     events += [f"{id} removed" for id in before if id not in after and id.upper() not in withdrawn]
+    return events
+
+
+def pr_events(old, new):
+    """What happened on a card's PR between two of the lander's reads of it (kanvas.py `pr_status`). The first
+    read, and the first after the PR is relinked, report nothing: only changes the overseer can act on are news."""
+    if not old or not new:
+        return []
+    events = []
+    if new.get("review") != old.get("review") and new.get("review") in ("approved", "changes"):
+        events.append("PR approved" if new["review"] == "approved" else "PR changes requested")
+    if new.get("ci") != old.get("ci") and new.get("ci") in ("failed", "passed"):
+        events.append(f"PR CI {new['ci']}")
+    # A status written before the lander counted comments has no count to compare with.
+    added = new.get("comments", 0) - old["comments"] if "comments" in old else 0
+    if "PR changes requested" in events:
+        added -= 1  # that review is in the count too, which it must be where GitHub sets no review decision
+    if added > 0:
+        events.append(f"PR has {added} new comment{'s' if added > 1 else ''}")
+    if new.get("state") != old.get("state") and new.get("state") in ("merged", "closed"):
+        events.append(f"PR {new['state']}")
     return events

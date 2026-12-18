@@ -128,6 +128,67 @@ class BoardEventTests(unittest.TestCase):
         self.assertEqual(gates.withdrawn("Bash", {"command": "python3 kanvas.py --board b.json withdraw KV-6"}), {"KV-6"})
         self.assertEqual(gates.withdrawn("Bash", {"command": "kanvas status"}), set())
         self.assertEqual(gates.withdrawn("Read", {"file_path": "kanvas withdraw KV-3"}), set())
+    def pr_events(self, old, new, notes=()):
+        def card(status):
+            t = task("A-1", "review", notes)
+            t.update(pr="https://github.com/o/r/pull/7", **({"pr_status": status} if status is not None else {}))
+            return t
+        return gates.board_events(board(card(old)), board(card(new)), me="overseer")
+
+    def test_pr_approval_ci_result_comments_and_merge_are_events(self):
+        url = "https://github.com/o/r/pull/7"
+        base = {"state": "open", "ci": "pending", "review": "waiting", "comments": 0}
+        self.assertEqual(self.pr_events(base, {**base, "review": "approved"}), [f"A-1 PR approved: {url}"])
+        self.assertEqual(self.pr_events(base, {**base, "review": "changes"}), [f"A-1 PR changes requested: {url}"])
+        self.assertEqual(self.pr_events(base, {**base, "ci": "failed"}), [f"A-1 PR CI failed: {url}"])
+        self.assertEqual(self.pr_events(base, {**base, "ci": "passed"}), [f"A-1 PR CI passed: {url}"])
+        self.assertEqual(self.pr_events(base, {**base, "comments": 2}), [f"A-1 PR has 2 new comments: {url}"])
+        self.assertEqual(self.pr_events({**base, "comments": 2}, {**base, "comments": 3}),
+                         [f"A-1 PR has 1 new comment: {url}"])
+        self.assertEqual(self.pr_events(base, {**base, "state": "merged"}), [f"A-1 PR merged: {url}"])
+        self.assertEqual(self.pr_events(base, {**base, "state": "closed"}), [f"A-1 PR closed: {url}"])
+
+    def test_quiet_pr_changes_wake_nothing(self):
+        base = {"state": "open", "ci": "passed", "review": "waiting"}
+        self.assertEqual(self.pr_events(base, {**base, "ci": "pending"}), [])  # a new push starts CI again
+        self.assertEqual(self.pr_events(base, {**base, "greptile": 4}), [])
+        self.assertEqual(self.pr_events(base, {**base, "state": "draft"}), [])
+
+    def test_a_pr_first_read_wakes_nothing(self):
+        # The lander's first read, and its read after `kanvas link` relinks the PR, are not news.
+        self.assertEqual(self.pr_events(None, {"state": "open", "review": "approved"}), [])
+
+    def test_a_status_from_before_comments_were_counted_reports_no_old_comments(self):
+        old = {"state": "open", "review": "waiting"}  # written by a lander that did not count comments
+        self.assertEqual(self.pr_events(old, {**old, "comments": 3}), [])
+
+    def test_a_change_request_is_one_event_not_also_a_new_comment(self):
+        url = "https://github.com/o/r/pull/7"
+        base = {"state": "open", "review": "waiting", "comments": 1}
+        self.assertEqual(self.pr_events(base, {**base, "review": "changes", "comments": 2}),
+                         [f"A-1 PR changes requested: {url}"])
+        # Comments that come with it, with an approval or with a review going back to waiting still count.
+        self.assertEqual(self.pr_events(base, {**base, "review": "changes", "comments": 3}),
+                         [f"A-1 PR changes requested: {url}", f"A-1 PR has 1 new comment: {url}"])
+        self.assertEqual(self.pr_events(base, {**base, "review": "approved", "comments": 2}),
+                         [f"A-1 PR approved: {url}", f"A-1 PR has 1 new comment: {url}"])
+        self.assertEqual(self.pr_events({**base, "review": "changes"}, {**base, "comments": 2}),
+                         [f"A-1 PR has 1 new comment: {url}"])
+
+    def test_a_relinked_pr_is_not_compared_with_the_old_one(self):
+        old, new = task("A-1", "review"), task("A-1", "review")
+        old.update(pr="u/5", pr_status={"state": "open", "review": "waiting", "comments": 0})
+        new.update(pr="u/8", pr_status={"state": "merged", "review": "approved", "comments": 2})
+        self.assertEqual(gates.board_events(board(old), board(new)), [])
+
+    def test_a_pr_event_wakes_it_even_beside_its_own_note(self):
+        mine = [{"by": "overseer", "text": "Checked"}]
+        base = {"state": "open", "review": "waiting"}
+        old = task("A-1", "review")
+        old.update(pr="u", pr_status=base)
+        new = task("A-1", "review", mine)
+        new.update(pr="u", pr_status={**base, "review": "approved"})
+        self.assertEqual(gates.board_events(board(old), board(new), me="overseer"), ["A-1 PR approved: u"])
 
     def test_an_unchanged_board_wakes_nothing(self):
         b = board(task("A-1", "todo", [{"by": "human", "text": "ok"}]))
