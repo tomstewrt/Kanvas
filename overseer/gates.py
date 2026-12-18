@@ -13,6 +13,7 @@ import kanvas  # noqa: E402
 BOARD = r"\S*kanvas\.json(?![\w.])"
 GATED_COMMANDS = [
     (re.compile(r"\bgh\b.*\bpr\s+merge\b|/pulls/\d+/merge\b|\bmergePullRequest\b"), "merging a PR"),
+    (re.compile(r"/needs-you/\d|/overturn\b"), "answering your own Needs-you queue"),
     (re.compile(r"\bgit\b.*\bpush\b.*(\s--force|\s-[a-zA-Z]*f[a-zA-Z]*(\s|$)|[\s:]\+\S)"), "a force push"),
     (re.compile(rf">\s*{BOARD}|\bsed\s+-i.*{BOARD}|\b(tee|mv)\b[^|;&]*{BOARD}|\bcp\s+(-\S+\s+)*\S+\s+{BOARD}"
                 rf"|\b(rm|truncate)\b[^|;&]*{BOARD}|\bgit\s+(checkout|restore)\b[^|;&]*{BOARD}"
@@ -39,14 +40,14 @@ def needs_you(tool, inp, human_dm=None):
     return None
 
 
-WITHDRAW = re.compile(r"\bkanvas\s+withdraw((?:\s+[A-Z][A-Z0-9]*-\d+)+)")
+WITHDRAW = re.compile(r"\bkanvas(?:\.py)?\b[^|;&]*?\bwithdraw((?:\s+[A-Za-z][A-Za-z0-9]*-\d+)+)")
 
 
 def withdrawn(tool, inp):
     """The task IDs a tool call of the overseer's withdraws, so their removal does not wake it."""
     if tool != "Bash":
         return set()
-    return {id for m in WITHDRAW.finditer(str(inp.get("command", ""))) for id in m.group(1).split()}
+    return {id.upper() for m in WITHDRAW.finditer(str(inp.get("command", ""))) for id in m.group(1).split()}
 
 
 def board_events(old, new, me=None, withdrawn=()):
@@ -70,5 +71,5 @@ def board_events(old, new, me=None, withdrawn=()):
         q = kanvas.open_question(t)
         if q and q != kanvas.open_question(was):
             events.append(f"{id} asks: {kanvas.question_text(q)}")
-    events += [f"{id} removed" for id in before if id not in after and id not in withdrawn]
+    events += [f"{id} removed" for id in before if id not in after and id.upper() not in withdrawn]
     return events

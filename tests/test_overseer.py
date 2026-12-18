@@ -1,16 +1,30 @@
 """Tests for the overseer spike's pure parts: which tool calls wait for the human, and which board changes wake it.
 Run with: python -m unittest discover -s tests -v"""
 
+import asyncio
 import os
 import shutil
 import sys
 import tempfile
+import time
+import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "overseer"))
 import gates  # noqa: E402
 import needs  # noqa: E402
+
+# overseer.py needs the Agent SDK, which the standard-library suite does not install: a stand-in carries the names.
+sdk = types.ModuleType("claude_agent_sdk")
+for name in ("AssistantMessage", "ClaudeAgentOptions", "ClaudeSDKClient", "HookMatcher", "ResultMessage",
+             "SystemMessage", "TextBlock", "ToolUseBlock"):
+    setattr(sdk, name, type(name, (), {}))
+sdk.PermissionResultAllow = type("PermissionResultAllow", (), {"__init__": lambda self, **kw: None})
+sdk.PermissionResultDeny = type("PermissionResultDeny", (), {"__init__": lambda self, message="": setattr(self, "message", message)})
+sys.modules.setdefault("claude_agent_sdk", sdk)
+import overseer  # noqa: E402
 
 
 def board(*tasks):
@@ -55,6 +69,14 @@ class NeedsYouGateTests(unittest.TestCase):
                     "git checkout -- kanvas.json", "git restore kanvas.json"):
             self.assertIsNotNone(self.gated("Bash", command=cmd), cmd)
 
+    def test_answering_its_own_needs_you_queue_waits_for_the_human(self):
+        # The overseer runs on this computer, so the local endpoints alone cannot tell its Yes from the human's.
+        for cmd in ("curl -X POST -H 'Content-Type: application/json' -d '{\"answer\":\"yes\"}' http://127.0.0.1:8788/needs-you/1",
+                    "curl -d @a.json localhost:8765/api/overseer/needs-you/12",
+                    "curl -d '{\"task\":\"KV-1\"}' http://127.0.0.1:8765/api/overseer/overturn"):
+            self.assertIsNotNone(self.gated("Bash", command=cmd), cmd)
+        self.assertIsNone(self.gated("Bash", command="curl -s http://127.0.0.1:8765/api/overseer/needs-you"))
+
     def test_routine_factory_work_goes_ahead(self):
         for cmd in ("kanvas status", "kanvas note KV-1 hi", "gh pr view 3 --json state",
                     "gh pr edit 3 --add-label queue", "rex window list", "git push origin fix-f",
@@ -92,9 +114,12 @@ class BoardEventTests(unittest.TestCase):
     def test_a_task_the_overseer_withdrew_does_not_wake_it(self):
         old = board(task("A-1", "proposed"), task("A-2", "proposed"))
         self.assertEqual(gates.board_events(old, board(), me="overseer", withdrawn={"A-1"}), ["A-2 removed"])
+        self.assertEqual(gates.board_events(board(task("a-3", "proposed")), board(), withdrawn={"A-3"}), [])
 
     def test_withdrawn_reads_the_ids_from_the_overseers_kanvas_command(self):
         self.assertEqual(gates.withdrawn("Bash", {"command": "kanvas withdraw KV-3 KV-4 --as overseer"}), {"KV-3", "KV-4"})
+        self.assertEqual(gates.withdrawn("Bash", {"command": "kanvas withdraw kv-5"}), {"KV-5"})
+        self.assertEqual(gates.withdrawn("Bash", {"command": "python3 kanvas.py --board b.json withdraw KV-6"}), {"KV-6"})
         self.assertEqual(gates.withdrawn("Bash", {"command": "kanvas status"}), set())
         self.assertEqual(gates.withdrawn("Read", {"file_path": "kanvas withdraw KV-3"}), set())
 
@@ -175,10 +200,76 @@ class NeedsYouQueueTests(unittest.TestCase):
         self.q.answer(item["id"], True, "")
         self.assertEqual([i["id"] for i in self.q.approved()], [item["id"]])
 
+    def test_a_yes_lapses_after_an_hour(self):
+        item, _ = self.post()
+        self.q.answer(item["id"], True)
+        with mock.patch("time.time", return_value=time.time() + needs.APPROVAL_TTL + 1):
+            self.assertEqual(self.q.approved(), [])
+            self.assertFalse(self.q.take("mcp__slack__slack_send_message", {"channel_id": "C1", "text": "PR 3"}))
+            self.assertEqual(self.q.items()[0]["status"], "expired")
+            self.assertTrue(self.post()[1])  # asking again is a new item
+
     def test_a_damaged_file_starts_an_empty_queue(self):
-        with open(self.path, "w") as f:
-            f.write("{not json")
-        self.assertEqual(needs.Queue(self.path).items(), [])
+        for bad in ("{not json", '{"items": 5}', '{"items": [{}]}', '{"items": [{"id": 1, "status": "waiting"}]}'):
+            with open(self.path, "w") as f:
+                f.write(bad)
+            self.assertEqual(needs.Queue(self.path).items(), [], bad)
+            self.assertTrue(os.path.exists(self.path + ".bad"))
+
+
+class GateHookTests(unittest.TestCase):
+    """The sidecar's hooks: a gated call is refused and queued, the human's Yes lets it through once, and a failure
+    to save the queue still refuses it."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp(prefix="kanvas-hook-")
+        self.addCleanup(shutil.rmtree, d)
+        self.path = os.path.join(d, "q.json")
+        overseer.needs_you = needs.Queue(self.path)
+        overseer.said["last"] = ""
+        overseer.mine_withdrawn.clear()
+        overseer.published = []
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(overseer, "publish", lambda kind, **d: None).start()
+
+    def hook(self, command, description=None):
+        inp = {"command": command}
+        if description:
+            inp["description"] = description
+        out = asyncio.run(overseer.gate_hook({"tool_name": "Bash", "tool_input": inp}, None, None))
+        return (out.get("hookSpecificOutput") or {}).get("permissionDecision", "go")
+
+    def test_a_held_call_runs_once_after_yes(self):
+        self.assertEqual(self.hook("gh pr merge 3", "Merge PR 3"), "deny")
+        item = overseer.needs_you.items()[0]
+        self.assertEqual((item["status"], item["reason"]), ("waiting", "Merge PR 3"))
+        overseer.needs_you.answer(item["id"], True)
+        self.assertEqual(self.hook("gh pr merge 3"), "allow")
+        self.assertEqual(self.hook("gh pr merge 3"), "deny")
+
+    def test_a_queue_that_cannot_be_saved_still_refuses(self):
+        with mock.patch.object(needs.Queue, "_save", side_effect=OSError("disk full")):
+            self.assertEqual(self.hook("gh pr merge 3"), "deny")
+
+    def test_an_approved_permission_ask_is_not_asked_again(self):
+        ask = asyncio.run(overseer.ask_tom("Bash", {"command": "date"}, None))
+        self.assertIsInstance(ask, sdk.PermissionResultDeny)
+        overseer.needs_you.answer(overseer.needs_you.items()[0]["id"], True)
+        self.assertEqual(self.hook("date"), "allow")  # the hook spends the Yes ...
+        ok = asyncio.run(overseer.ask_tom("Bash", {"command": "date"}, None))  # ... and the ask rule still fires
+        self.assertIsInstance(ok, sdk.PermissionResultAllow)
+        self.assertEqual(len(overseer.needs_you.items()), 1)
+
+    def test_the_reason_is_this_turns_words_not_an_older_turn(self):
+        overseer.said["last"] = "Old thought\nI will tidy the board"
+        self.hook("gh pr merge 4")
+        self.assertEqual(overseer.needs_you.items()[0]["reason"], "I will tidy the board")
+
+    def test_only_a_withdraw_that_goes_ahead_counts_as_the_overseers_own(self):
+        self.hook("kanvas withdraw KV-5 && gh pr merge 3")
+        self.assertEqual(overseer.mine_withdrawn, set())
+        self.hook("kanvas withdraw KV-6")
+        self.assertEqual(overseer.mine_withdrawn, {"KV-6"})
 
 
 if __name__ == "__main__":

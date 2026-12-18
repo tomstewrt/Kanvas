@@ -20,12 +20,13 @@ import asyncio
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, HookMatcher,
+from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, PermissionResultAllow,
                               PermissionResultDeny, ResultMessage, SystemMessage, TextBlock, ToolUseBlock)
 
 import gates
@@ -40,6 +41,7 @@ subscribers = []  # one queue.Queue per open /stream
 needs_you = None  # the saved needs.Queue, opened in main()
 said = {"last": ""}  # the overseer's latest words, the reason a call it then makes is shown with
 mine_withdrawn = set()  # task IDs the overseer withdrew itself, whose removal must not wake it
+let_through = {}  # needs.key of a call the hook just let through on a Yes -> when, so an ask rule does not ask again
 spend = {"day": time.strftime("%Y-%m-%d"), "usd": 0.0, "turns": 0}
 
 
@@ -62,23 +64,44 @@ def hold(tool, inp, why):
             "other work. You will get a message with their answer: on Yes, make exactly this call again.")
 
 
+def hold_safely(tool, inp, why):
+    """hold(), refusing the call even when the queue cannot be saved: a hook that raises would let it run."""
+    try:
+        return hold(tool, inp, why)
+    except Exception as e:
+        publish("error", text=f"Needs you could not queue {tool}: {type(e).__name__}: {e}")
+        return f"This is the human's call ({why}), and it could not be queued for them ({e}). Do not make it; tell them."
+
+
+def approved(tool, inp):
+    try:
+        return needs_you.take(tool, inp)
+    except Exception as e:  # cannot record the Yes as spent: refuse rather than risk running it twice
+        publish("error", text=f"Needs you could not read the queue: {type(e).__name__}: {e}")
+        return False
+
+
 async def gate_hook(input_data, tool_use_id, context):
     """PreToolUse: runs for every tool call, whatever the permission mode, so nothing skips the Needs-you gates."""
     tool, inp = input_data["tool_name"], input_data.get("tool_input") or {}
-    if needs_you.take(tool, inp):  # the human said Yes to this very call
+    why = gates.needs_you(tool, inp, os.environ.get("OVERSEER_HUMAN_DM"))
+    if approved(tool, inp):  # the human said Yes to this very call
+        let_through[needs.key(tool, inp)] = time.monotonic()
+        mine_withdrawn.update(gates.withdrawn(tool, inp))
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                        "permissionDecisionReason": "The human said Yes in Needs you."}}
-    mine_withdrawn.update(gates.withdrawn(tool, inp))
-    why = gates.needs_you(tool, inp, os.environ.get("OVERSEER_HUMAN_DM"))
     if not why:
+        mine_withdrawn.update(gates.withdrawn(tool, inp))  # only a call that goes ahead removes anything
         return {}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                   "permissionDecisionReason": hold(tool, inp, why)}}
+                                   "permissionDecisionReason": hold_safely(tool, inp, why)}}
 
 
 async def ask_tom(tool, inp, context):
     """A permission rule said "ask" and no one sits at a terminal: the ask waits in Needs you instead of hanging."""
-    return PermissionResultDeny(message=hold(tool, inp, "permission ask: " + (getattr(context, "title", None) or tool)))
+    if time.monotonic() - let_through.pop(needs.key(tool, inp), -60) < 60 or approved(tool, inp):
+        return PermissionResultAllow()  # the human already said Yes; the hook spent it a moment ago
+    return PermissionResultDeny(message=hold_safely(tool, inp, "permission ask: " + (getattr(context, "title", None) or tool)))
 
 
 def answer_message(item):
@@ -122,6 +145,7 @@ async def run_session(board_path, inbox, budget, settings=None, resume=None):
 
 
 async def turn(client, text):
+    said["last"] = ""  # a held call's reason must come from this turn
     await client.query(text)
     async for msg in client.receive_response():
         if isinstance(msg, SystemMessage) and msg.subtype == "init":
@@ -169,7 +193,7 @@ async def watch_board(board_path, inbox):
         except (OSError, ValueError):
             continue  # moved away or caught mid-write; the next tick reads it
         mtime, events = m, gates.board_events(old, new, me=ME, withdrawn=mine_withdrawn)
-        mine_withdrawn.intersection_update(t["id"] for t in new.get("tasks", []))  # removed now; an ID can come back
+        mine_withdrawn.clear()  # spent, or the withdraw failed; either way an ID can come back
         old = new
         if events:
             await inbox.put("Board events:\n" + "\n".join(f"- {e}" for e in events))
@@ -267,13 +291,16 @@ def http_handler(loop, inbox, port):
                     return self._json({"error": "Empty message"}, 400)
                 self.tell(text)
                 return self._json({"queued": True})
-            if self.path.startswith("/needs-you/"):
+            numbered = re.fullmatch(r"/needs-you/([0-9]+)", self.path)
+            if numbered:
                 if body.get("answer") not in ("yes", "no"):
                     return self._json({"error": "Expected answer yes or no"}, 400)
                 try:
-                    item = needs_you.answer(int(self.path.split("/")[2]), body["answer"] == "yes", reason)
-                except (KeyError, ValueError) as e:
-                    return self._json({"error": f"No waiting item {e}" if isinstance(e, KeyError) else str(e)}, 409)
+                    item = needs_you.answer(int(numbered.group(1)), body["answer"] == "yes", reason)
+                except KeyError as e:
+                    return self._json({"error": f"No item {e}"}, 404)
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 409)
                 publish("needs_you_answer", **item)
                 self.tell(answer_message(item))
                 return self._json(item)

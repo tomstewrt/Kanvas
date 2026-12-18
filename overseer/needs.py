@@ -10,7 +10,8 @@ import os
 import threading
 import time
 
-WAITING, APPROVED, RAN, REFUSED = "waiting", "approved", "ran", "refused"
+WAITING, APPROVED, RAN, REFUSED, EXPIRED = "waiting", "approved", "ran", "refused", "expired"
+APPROVAL_TTL = 3600  # seconds a Yes stays good for: an old Yes must not let a call through days later
 
 
 def key(tool, inp):
@@ -26,11 +27,18 @@ class Queue:
         self.lock = threading.Lock()  # the HTTP threads and the session's event loop both use it
         try:
             with open(path, encoding="utf-8") as f:
-                self._items = json.load(f)["items"]
+                items = json.load(f)["items"]
+            if not all(isinstance(i, dict) and isinstance(i.get("id"), int) and isinstance(i.get("status"), str)
+                       and "tool" in i and "input" in i for i in items):
+                raise ValueError("not a list of items")
+            self._items = items
         except FileNotFoundError:
             self._items = []
         except (OSError, ValueError, KeyError, TypeError):
-            os.replace(path, path + ".bad")  # kept for a look, not overwritten
+            try:
+                os.replace(path, path + ".bad")  # kept for a look, not overwritten
+            except OSError:
+                pass
             self._items = []
 
     def _save(self):
@@ -40,8 +48,17 @@ class Queue:
             json.dump({"items": self._items}, f, ensure_ascii=False, indent=1)
         os.replace(tmp, self.path)
 
+    def _expire(self):
+        """Under the lock: a Yes the overseer did not act on within the hour lapses."""
+        old = [i for i in self._items if i["status"] == APPROVED and time.time() - i.get("answered_at", 0) > APPROVAL_TTL]
+        for i in old:
+            i["status"] = EXPIRED
+        if old:
+            self._save()
+
     def items(self):
         with self.lock:
+            self._expire()
             return [dict(i) for i in self._items]
 
     def approved(self):
@@ -51,6 +68,7 @@ class Queue:
         """Queues a call, or returns the one already waiting for the same call. Returns (item, whether it is new)."""
         k = key(tool, inp)
         with self.lock:
+            self._expire()
             for i in self._items:
                 if i["status"] in (WAITING, APPROVED) and key(i["tool"], i["input"]) == k:
                     return dict(i), False
@@ -70,7 +88,7 @@ class Queue:
             if item["status"] != WAITING:
                 raise ValueError(f"Item {id} is already {item['status']}")
             item.update(status=APPROVED if yes else REFUSED, answer=reason,
-                        answered=time.strftime("%Y-%m-%d %H:%M:%S"))
+                        answered=time.strftime("%Y-%m-%d %H:%M:%S"), answered_at=time.time())
             self._save()
             return dict(item)
 
@@ -78,6 +96,7 @@ class Queue:
         """True once for a call the human said Yes to, which then counts as run."""
         k = key(tool, inp)
         with self.lock:
+            self._expire()
             for i in self._items:
                 if i["status"] == APPROVED and key(i["tool"], i["input"]) == k:
                     i["status"] = RAN
