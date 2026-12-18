@@ -135,7 +135,9 @@ def options(board_path, budget, settings=None, resume=None):
         setting_sources=["user", "project", "local"],
         system_prompt={"type": "preset", "preset": "claude_code",
                        "append": "You are the Kanvas factory overseer, running unattended inside `kanvas serve`. "
-                                 "Messages starting 'Board events:' come from the board, not from the human. "
+                                 "Messages starting 'Board events:' come from the board, not from the human; lines naming a PR come from "
+                                 "the lander's gh polling. The lander already starts a fixer for failing CI, conflicts and review comments, "
+                                 "and queues approved PRs: never fix or merge a PR yourself; note on the card what you did about it. "
                                  "Pass -m to every kanvas state change, so your own moves don't wake you. "
                                  f"Accept a Review card with no PR, once its checks pass, with the {ACCEPT} tool; "
                                  "every other Done and accept stays the human's. "
