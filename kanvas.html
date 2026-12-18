@@ -4572,6 +4572,17 @@ function showDialog(dlg) {
   else (dlg.querySelector("input:not([type=checkbox]), textarea, select") || dlg.querySelector("button[value=ok]") || dlg).focus();
 }
 
+// The overseer's daily spend cap. Set here only, never from the CLI, so the overseer cannot raise its own.
+async function spendCapDialog() {
+  const data = await modal("Daily spend cap", [
+    h("p", {}, "The estimated cost of the overseer's turns and its fixers, in US dollars a day. At 80% the overseer messages you; at the cap no agents or fixers start, and Needs you asks whether to raise today's cap."),
+    h("label", { class: "field" }, "US dollars a day", h("input", { name: "cap", type: "number", min: "0", step: "any", inputmode: "decimal", autocomplete: "off", value: board.daily_cap_usd ?? "", placeholder: "No cap" })),
+  ]);
+  if (!data) return;
+  const cap = Number(data.get("cap") || 0);
+  commit((b) => { if (cap > 0) b.daily_cap_usd = cap; else delete b.daily_cap_usd; });
+}
+
 // The board's address for phones on Tailscale, as a QR code; opens Kanvas to phones first if needed.
 function phoneDialog() {
   const body = h("div", { class: "phone" });
@@ -5216,6 +5227,7 @@ function boardMenu() {
     boards.length ? "sep" : null,
     store.readOnly ? null : { label: "Rename board", icon: "edit", run: () => { ui.editingTitle = true; renderHeader(); } },
     store.readOnly ? null : { label: "Groups…", icon: "lanes", run: groupsDialog },
+    store.readOnly ? null : { label: "Daily spend cap…", icon: "stop", run: spendCapDialog },
     store.kind === "server" ? { label: "Open on your phone…", icon: "phone", run: phoneDialog } : null,
     store.kind === "server" && canManageBoards && !closedBoard ? { label: "Close current board", icon: "x", run: closeBoard } : null,
     phone.matches ? null : "sep",

@@ -3402,6 +3402,52 @@ def overseer_needs_you(board):
     return overseer_state(board)[:-len(".json")] + "-needs-you.json"
 
 
+def overseer_spend(board):
+    """Today's estimated spend of the board's overseer and fixers, beside its state so it survives restarts."""
+    return overseer_state(board)[:-len(".json")] + "-spend.json"
+
+
+def spend_today(board, today=None):
+    """{"day", "usd", "extra"} for today: `extra` is what the human added to today's cap. A new day starts at zero."""
+    today = today or time.strftime("%Y-%m-%d")
+    try:
+        saved = json.loads(read_text_file(overseer_spend(board)))
+    except (OSError, ValueError):
+        saved = None
+    if not isinstance(saved, dict) or saved.get("day") != today:
+        return {"day": today, "usd": 0.0, "extra": 0.0}
+    for k in ("usd", "extra"):
+        if not isinstance(saved.get(k), (int, float)) or isinstance(saved.get(k), bool):
+            saved[k] = 0.0
+    return saved
+
+
+def update_spend(board, fn, today=None):
+    """Applies `fn` to today's spend under a lock: the overseer and the lander both add to it."""
+    path = overseer_spend(board)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with locked(path):
+        spend = spend_today(board, today)
+        fn(spend)
+        write_text_atomic(path, json.dumps(spend))
+    return spend
+
+
+def daily_cap(board, spend):
+    """Today's cap in USD: the board's `daily_cap_usd` plus what the human added today, or None when the board sets
+    none. The cap is set in the browser only, so the overseer cannot raise its own."""
+    cap = board.get("daily_cap_usd")
+    if not isinstance(cap, (int, float)) or isinstance(cap, bool) or cap <= 0:
+        return None
+    return cap + spend.get("extra", 0)
+
+
+def over_cap(path, board):
+    spend = spend_today(path)
+    cap = daily_cap(board, spend)
+    return cap is not None and spend["usd"] >= cap
+
+
 def start_overseer(board):
     """Starts the overseer from `serve`, on the main thread."""
     overseer = Overseer(board, overseer_state(board))
@@ -3575,6 +3621,8 @@ def agent_tick(path, run=run_command, cap=3):
     tasks = task_map(board)
     live = sum(1 for t in board["tasks"] if t["state"] in ("todo", "doing") and agent_pane(t)
                and _pane_status(run, agent_pane(t)[0]) is not None)
+    if over_cap(path, board):
+        live = cap  # today's spend cap is reached: tidy up, start nothing until the human raises it
     notes = {}
     for t in board["tasks"]:
         if t["state"] == "done" and agent_pane(t):
@@ -3615,6 +3663,9 @@ def agent_loop(paths, cap):
 
 PR_FIELDS = "url,state,isDraft,mergeable,reviewDecision,headRefOid,author,labels,statusCheckRollup,comments,reviews"
 POST_QUESTION = "Post for review?"
+# shortcut: a fixer runs in a Rex pane whose cost the lander never sees, so each counts as this flat estimate; read
+# its real cost (`claude -p --output-format json`) if the cap stops work too early or too late.
+FIXER_ESTIMATE_USD = 1.0
 GREPTILE_RE = re.compile(r"Confidence Score:\s*(\d)\s*/\s*5")
 CHECK_FAILED = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 CHECK_PASSED = {"SUCCESS", "NEUTRAL", "SKIPPED"}
@@ -3704,8 +3755,9 @@ def pr_status(pr):
     return status
 
 
-def _land(run, folder, task, pr):
+def _land(run, path, board, task, pr):
     """What the lander does for one Review card with a PR. Returns (note, extra note fields) or None."""
+    folder = os.path.dirname(os.path.abspath(path))
     url, sha = pr.get("url") or task["pr"], pr.get("headRefOid")
     if pr.get("state") == "MERGED":
         return f"Merged: {url}", {"done": True}
@@ -3733,11 +3785,14 @@ def _land(run, folder, task, pr):
         if not worktree:
             return None if _keyed(task, "no-worktree") else (
                 "Fixer not started: this card has no worktree from the factory. [no-worktree]", {})
+        if over_cap(path, board):
+            return None  # today's spend cap is reached; the overseer asks the human to raise it
         prompt = FIXER_PROMPT.format(pr=url, id=task["id"], title=task.get("title", ""), handover=task.get("handover") or "(none)",
                                      events="; ".join(text for _, text in events))
         block = _open_pane(run, task["id"], worktree, ["claude", "-p", "--permission-mode", "auto", prompt])
         if not block:
             return "Fixer not started: Rex did not open a pane.", {}
+        update_spend(path, lambda sp: sp.update(usd=sp["usd"] + FIXER_ESTIMATE_USD))
         return f"Fixer started for: {'; '.join(t for _, t in events)}, in pane {block}. {keys}", {}
 
     # An approved PR waits for the merge queue, and a posted one for its reviewer: only fix events need the lander.
@@ -3780,7 +3835,7 @@ def lander_tick(path, run=run_command):
         status = pr_status(pr)
         if status != t.get("pr_status"):
             statuses[t["id"]] = (t["pr"], status)
-        r = _land(run, folder, t, pr) if t["state"] == "review" else None
+        r = _land(run, path, board, t, pr) if t["state"] == "review" else None
         if r:
             results[t["id"]] = r
 

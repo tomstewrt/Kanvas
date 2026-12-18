@@ -4659,6 +4659,23 @@ class AgentFactoryTests(TempBoard):
         self.tick(FakeRun(**{"rex block call": (1, "")}), cap=1)
         self.assertEqual(len(self.kanvas_notes("DV-10")), 1)
 
+    def test_no_agent_starts_once_todays_spend_reaches_the_cap_on_the_board(self):
+        board = self.board()
+        board["daily_cap_usd"] = 2
+        write_board(self.path, board)
+        kanvas.update_spend(self.path, lambda s: s.update(usd=2.0))
+        run = FakeRun()
+        self.tick(run)
+        self.assertEqual(self.kanvas_notes("DV-02"), [])
+        kanvas.update_spend(self.path, lambda s: s.update(extra=2.0))  # the human raised today's cap
+        self.tick(run)
+        self.assertEqual(len(self.kanvas_notes("DV-02")), 1)
+
+    def test_without_a_cap_on_the_board_spend_stops_nothing(self):
+        kanvas.update_spend(self.path, lambda s: s.update(usd=500.0))
+        self.tick(FakeRun())
+        self.assertEqual(len(self.kanvas_notes("DV-02")), 1)
+
     def test_a_card_with_no_repo_asks_which_once_then_starts_on_the_answer(self):
         board = self.board()
         kanvas.find_task(board, "DV-02")["desc"] = "Repo: ../elsewhere"
@@ -4952,6 +4969,19 @@ class LanderTests(TempBoard):
         self.tick(run)
         self.assertIn(["rex", "block", "call", "-b", "block:1", "program_status"], run.calls)
 
+    def test_a_fixer_adds_its_estimate_to_todays_spend_and_none_starts_over_the_cap(self):
+        failing = [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]
+        board = self.board()
+        board["daily_cap_usd"] = kanvas.FIXER_ESTIMATE_USD
+        write_board(self.path, board)
+        run = FakeRun(**{"gh pr view": pr_view(statusCheckRollup=failing)})
+        self.tick(run)
+        self.assertEqual(kanvas.spend_today(self.path)["usd"], kanvas.FIXER_ESTIMATE_USD)
+        self.gone(run)
+        run.answers[("gh", "pr", "view")] = pr_view(statusCheckRollup=failing, headRefOid="sha2")
+        self.tick(run)
+        self.assertEqual(len(self.claude_runs(run)), 1)
+
     def test_cards_without_a_pr_or_outside_review_are_left_alone(self):
         board = self.board()
         board["tasks"] += [task("DV-03", "review", "DV"), task("DV-04", "todo", "DV", pr=PR)]
@@ -4960,6 +4990,39 @@ class LanderTests(TempBoard):
         run = FakeRun(**{"gh pr view": pr_view(state="MERGED")})
         self.tick(run)
         self.assertEqual(run.called("gh"), [])
+
+
+class SpendLedgerTests(TempBoard):
+    """Today's estimated spend, kept beside the overseer's state, and the cap the human sets on the board."""
+
+    def test_spend_starts_at_zero_and_adds_up(self):
+        self.assertEqual(kanvas.spend_today(self.path)["usd"], 0)
+        kanvas.update_spend(self.path, lambda s: s.update(usd=s["usd"] + 0.5))
+        kanvas.update_spend(self.path, lambda s: s.update(usd=s["usd"] + 0.25))
+        self.assertEqual(kanvas.spend_today(self.path)["usd"], 0.75)
+
+    def test_a_new_day_starts_from_zero_and_drops_yesterdays_raise(self):
+        kanvas.update_spend(self.path, lambda s: s.update(usd=9.0, extra=5.0), today="2026-12-17")
+        self.assertEqual(kanvas.spend_today(self.path, today="2026-12-18"), {"day": "2026-12-18", "usd": 0.0, "extra": 0.0})
+
+    def test_a_damaged_ledger_reads_as_nothing_spent(self):
+        os.makedirs(os.path.dirname(kanvas.overseer_spend(self.path)), exist_ok=True)
+        with open(kanvas.overseer_spend(self.path), "w") as f:
+            f.write("{not json")
+        self.assertEqual(kanvas.spend_today(self.path)["usd"], 0)
+
+    def test_the_cap_is_the_boards_plus_todays_raise_and_only_a_positive_number_counts(self):
+        spend = {"usd": 0, "extra": 3}
+        self.assertEqual(kanvas.daily_cap({"daily_cap_usd": 10}, spend), 13)
+        for bad in (None, 0, -1, "10", True):
+            self.assertIsNone(kanvas.daily_cap({"daily_cap_usd": bad}, spend), bad)
+
+    def test_the_cap_survives_a_save_from_the_cli(self):
+        board = self.board()
+        board["daily_cap_usd"] = 7.5
+        write_board(self.path, board)
+        self.run_cli("note", "DV-02", "hi")
+        self.assertEqual(self.board()["daily_cap_usd"], 7.5)
 
 
 class PrStatusTests(unittest.TestCase):

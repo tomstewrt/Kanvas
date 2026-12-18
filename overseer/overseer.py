@@ -27,10 +27,12 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, PermissionResultAllow,
-                              PermissionResultDeny, ResultMessage, SystemMessage, TextBlock, ToolUseBlock)
+                              PermissionResultDeny, RateLimitEvent, ResultMessage, SystemMessage, TextBlock, ToolUseBlock)
 
 import gates
 import needs
+
+kanvas = gates.kanvas
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.join(os.path.dirname(HERE), "skill", "manager", "SKILL.md")
@@ -42,7 +44,12 @@ needs_you = None  # the saved needs.Queue, opened in main()
 said = {"last": ""}  # the overseer's latest words, the reason a call it then makes is shown with
 mine_withdrawn = {}  # task ID the overseer withdrew itself -> when, so its removal does not wake it
 let_through = {}  # needs.key of a call the hook just let through on a Yes -> when, so an ask rule does not ask again
-spend = {"day": time.strftime("%Y-%m-%d"), "usd": 0.0, "turns": 0}
+board_path = None  # the board this overseer runs, set in main()
+last_total = {"usd": 0.0}  # the session's running cost at the last turn, to count each turn's rise
+held = []  # board events that came while today's spend cap was reached, told once the human raises it
+WARN_AT = 0.8  # share of today's cap at which the overseer DMs the human
+# Needs-you items that ask the human a question, rather than hold one of the overseer's calls.
+SPEND_CAP, PLAN_LIMIT = "spend_cap", "plan_limit"
 
 
 def publish(kind, **data):
@@ -104,12 +111,94 @@ async def ask_tom(tool, inp, context):
     return PermissionResultDeny(message=hold_safely(tool, inp, "permission ask: " + (getattr(context, "title", None) or tool)))
 
 
+def count_turn(total):
+    """Adds a turn's cost to today's spend. The SDK reports the session's running total, so a turn costs its rise;
+    a total lower than the last one belongs to a new session, which counts from zero."""
+    if total is None:
+        return 0.0
+    cost = total - last_total["usd"] if total >= last_total["usd"] else total
+    last_total["usd"] = total
+    kanvas.update_spend(board_path, lambda s: s.update(usd=s["usd"] + cost))
+    return cost
+
+
+def check_spend():
+    """At WARN_AT of today's cap, returns a message telling the overseer to DM the human, once per cap. At the cap,
+    asks the human in Needs you whether to raise it, once per cap; kanvas.py meanwhile starts no agents or fixers."""
+    board, spend = kanvas.load_board(board_path), kanvas.spend_today(board_path)
+    cap = kanvas.daily_cap(board, spend)
+    if cap is None:
+        return []
+    if spend["usd"] >= cap:
+        if spend.get("asked") != cap:
+            item, new = needs_you.add(
+                SPEND_CAP, {"day": spend["day"], "cap": cap}, "today's spend cap is reached: raise today's cap?",
+                f"Today's estimated spend is ${spend['usd']:.2f} of the ${cap:.2f} cap, so no agents or fixers start and "
+                f"board events wait. Yes adds another ${board['daily_cap_usd']:g} for today.", recommend="no")
+            if new:
+                publish("needs_you", **item)
+            kanvas.update_spend(board_path, lambda s: s.update(asked=cap))
+        return []
+    if spend["usd"] < WARN_AT * cap or spend.get("warned") == cap:
+        return []
+    kanvas.update_spend(board_path, lambda s: s.update(warned=cap))
+    publish("spend_warning", usd=round(spend["usd"], 2), cap=cap)
+    dm = os.environ.get("OVERSEER_HUMAN_DM")
+    return [f"Spend: today's estimated spend is ${spend['usd']:.2f} of the ${cap:.2f} daily cap. Send the human one "
+            f"short Slack DM in channel {dm} saying so; at the cap, agents and fixers stop starting."] if dm else []
+
+
+def plan_limit(info):
+    """The Claude plan's own limit stopped a turn: the human hears it in Needs you, with the way past it."""
+    if info.status != "rejected":
+        return
+    until = time.strftime("%a %H:%M", time.localtime(info.resets_at)) if info.resets_at else "it resets"
+    item, new = needs_you.add(
+        PLAN_LIMIT, {"limit": info.rate_limit_type, "resets_at": info.resets_at}, "your Claude plan's usage limit",
+        f"The plan's {info.rate_limit_type or 'usage'} limit stops the overseer until {until}. Moving it to an API key "
+        "would keep it running, billed per use; that needs kanvas serve to pass the key on.", recommend="no")
+    if new:
+        publish("needs_you", **item)
+
+
+def wake(events):
+    """The message that wakes the overseer for these board events, or None while today's cap holds them back."""
+    try:
+        over = kanvas.over_cap(board_path, kanvas.load_board(board_path))
+    except (OSError, ValueError, kanvas.KanvasError):
+        over = False
+    if over:
+        held.extend(events)
+        publish("held", events=events)
+        return None
+    return "Board events:\n" + "\n".join(f"- {e}" for e in events)
+
+
 def answer_message(item):
+    if item["tool"] in (SPEND_CAP, PLAN_LIMIT):
+        return question_answered(item)
     what = f"item {item['id']} ({item['why']}: {item['tool']} {json.dumps(item['input'], ensure_ascii=False)[:300]})"
     if item["status"] == needs.APPROVED:
         return f"Needs you: the human said Yes to {what}. Make exactly that call again now." + (
             f" They added: {item['answer']}" if item.get("answer") else "")
     return f"Needs you: the human said No to {what}. Do not make it. Their reason: {item.get('answer') or 'none given'}"
+
+
+def question_answered(item):
+    """Acts on the human's answer to a question item; a Yes to raise the cap applies once, also after a restart."""
+    yes = item["status"] == needs.APPROVED
+    if yes and not needs_you.take(item["tool"], item["input"]):
+        return None  # applied already
+    if item["tool"] == PLAN_LIMIT:
+        return None  # nothing for the overseer to do: the human moves it to an API key or waits
+    if not yes:
+        return (f"Needs you: the human kept today's spend cap. Start nothing new today. Their reason: "
+                f"{item.get('answer') or 'none given'}")
+    base = kanvas.load_board(board_path).get("daily_cap_usd") or 0
+    spend = kanvas.update_spend(board_path, lambda s: s.update(extra=s.get("extra", 0) + base))
+    events, held[:] = held[:], []
+    return (f"Needs you: the human raised today's spend cap to ${kanvas.daily_cap({'daily_cap_usd': base}, spend):.2f}."
+            + ("" if not events else " Board events held while over the cap:\n" + "\n".join(f"- {e}" for e in events)))
 
 
 def options(board_dir, budget, settings=None, resume=None):
@@ -160,21 +249,14 @@ async def turn(client, text):
                     publish("text", text=b.text)
                 elif isinstance(b, ToolUseBlock):
                     publish("tool", name=b.name, input=b.input)
+        elif isinstance(msg, RateLimitEvent):
+            plan_limit(msg.rate_limit_info)
         elif isinstance(msg, ResultMessage):
-            today = time.strftime("%Y-%m-%d")
-            if spend["day"] != today:
-                spend.update(day=today, usd=0.0, turns=0)
-            # total_cost_usd is the session's running total, not this turn's.
-            cost = 0.0
-            if msg.total_cost_usd is not None:
-                cost = msg.total_cost_usd - spend.get("session_total", 0)
-                spend["session_total"] = msg.total_cost_usd
-            spend["usd"] += cost
-            spend["turns"] += 1
+            cost = count_turn(msg.total_cost_usd)
             if msg.is_error or msg.subtype != "success":
                 publish("error", text=f"turn ended with {msg.subtype}")
             publish("result", turn_usd=round(cost, 4), session_usd=msg.total_cost_usd, duration_ms=msg.duration_ms,
-                    usage=msg.usage, spend_today=round(spend["usd"], 4))
+                    usage=msg.usage, spend_today=round(kanvas.spend_today(board_path)["usd"], 4))
 
 
 def forget_withdrawn(board):
@@ -194,6 +276,11 @@ async def watch_board(board_path, inbox):
     while True:
         await asyncio.sleep(POLL)
         try:
+            for text in check_spend():  # every tick: the lander adds fixer costs between turns
+                await inbox.put(text)
+        except Exception as e:  # a busy or damaged ledger must not stop the board watch
+            publish("error", text=f"Spend check failed: {type(e).__name__}: {e}")
+        try:
             m = os.stat(board_path).st_mtime_ns
             if m == mtime:
                 continue
@@ -204,8 +291,9 @@ async def watch_board(board_path, inbox):
         mtime, events = m, gates.board_events(old, new, me=ME, withdrawn=fresh)
         forget_withdrawn(new)
         old = new
-        if events:
-            await inbox.put("Board events:\n" + "\n".join(f"- {e}" for e in events))
+        text = wake(events) if events else None
+        if text:
+            await inbox.put(text)
 
 
 PAGE = b"""<!doctype html><meta charset=utf-8><title>Overseer</title>
@@ -252,6 +340,8 @@ def http_handler(loop, inbox, port):
                 self.end_headers()
                 return self.wfile.write(PAGE)
             if self.path == "/needs-you":
+                spend = kanvas.spend_today(board_path)
+                spend["cap"] = kanvas.daily_cap(kanvas.load_board(board_path), spend)
                 return self._json({"items": needs_you.items(), "spend": spend})
             if self.path == "/stream":
                 self.send_response(200)
@@ -311,7 +401,9 @@ def http_handler(loop, inbox, port):
                 except ValueError as e:
                     return self._json({"error": str(e)}, 409)
                 publish("needs_you_answer", **item)
-                self.tell(answer_message(item))
+                text = answer_message(item)
+                if text:
+                    self.tell(text)
                 return self._json(item)
             if self.path == "/overturn":
                 task = str(body.get("task") or "").strip()
@@ -330,7 +422,8 @@ async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--board", default=None, help="kanvas.json; default: found from the current folder as the CLI does")
     ap.add_argument("--port", type=int, default=8788)
-    ap.add_argument("--budget", type=float, default=1.0, help="max_budget_usd for the session (spike safety cap)")
+    ap.add_argument("--budget", type=float, default=1.0,
+                    help="max_budget_usd for the session when the board sets no daily_cap_usd (spike safety cap)")
     ap.add_argument("--ask-rule", help="spike only: add this permissions.ask rule, e.g. 'Bash(date:*)'")
     ap.add_argument("--say", help="send this first message, then keep running")
     ap.add_argument("--resume", help="session id of the conversation to carry on (kanvas serve --overseer passes it)")
@@ -338,21 +431,25 @@ async def main():
     # It runs on the human's Claude login: a stray key must not bill an account by surprise. The init event's
     # api_key_source shows which one it used.
     os.environ.pop("ANTHROPIC_API_KEY", None)
+    global board_path, needs_you
     board_path = args.board or gates.kanvas.find_board(os.getcwd())
     if not board_path or not os.path.isfile(board_path):
         sys.exit("No kanvas.json found here or above; pass --board PATH.")
-    global needs_you
+    # The board's daily cap replaces the per-session spike budget, so two caps never disagree.
+    budget = None if kanvas.daily_cap(kanvas.load_board(board_path), {}) else args.budget
     needs_you = needs.Queue(gates.kanvas.overseer_needs_you(board_path))
     inbox = asyncio.Queue()
     for item in needs_you.approved():  # a Yes given while the sidecar was down, or before it could act
-        await inbox.put(answer_message(item))
+        text = answer_message(item)
+        if text:
+            await inbox.put(text)
     loop = asyncio.get_running_loop()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), http_handler(loop, inbox, args.port))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"Overseer for {board_path} at http://127.0.0.1:{args.port}/", file=sys.stderr, flush=True)
     if args.say:
         await inbox.put(args.say)
-    await asyncio.gather(run_session(board_path, inbox, args.budget,
+    await asyncio.gather(run_session(board_path, inbox, budget,
                                      json.dumps({"permissions": {"ask": [args.ask_rule]}}) if args.ask_rule else None,
                                      args.resume), watch_board(board_path, inbox))
 
