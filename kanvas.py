@@ -3647,14 +3647,20 @@ def _greptile(pr):
     return (scores[-1], reviews[-1] if reviews else "none") if scores else (None, None)
 
 
+def _colleague_comments(pr):
+    """Comments and commenting reviews left by people other than the PR's author and the bots, oldest first."""
+    me = (pr.get("author") or {}).get("login")
+    # shortcut: gh gives bots a plain login (github-actions, greptile-apps); add one here when it shows up.
+    by_colleague = lambda x: ((x.get("author") or {}).get("login") not in (me, None)
+                              and not any(b in x["author"]["login"] for b in ("greptile", "[bot]", "github-actions")))
+    reviews = [r for r in pr.get("reviews") or [] if r.get("state") in ("COMMENTED", "CHANGES_REQUESTED")]
+    return [c for c in pr.get("comments") or [] if by_colleague(c)], [r for r in reviews if by_colleague(r)]
+
+
 def _colleague_review(pr):
     """ID of the latest review a person other than the PR's author left, or None."""
-    me = (pr.get("author") or {}).get("login")
-    ids = [r.get("id") for r in pr.get("reviews") or []
-           if r.get("state") in ("COMMENTED", "CHANGES_REQUESTED")
-           and (r.get("author") or {}).get("login") not in (me, None)
-           and not any(b in r["author"]["login"] for b in ("greptile", "[bot]"))]
-    return ids[-1] if ids else None
+    reviews = _colleague_comments(pr)[1]
+    return reviews[-1].get("id") if reviews else None
 
 
 def _keyed(task, key):
@@ -3692,7 +3698,8 @@ def _pr_view(run, task):
 
 
 def pr_status(pr):
-    """The `pr_status` the board shows on a card's PR chip: state, CI, Greptile score and review decision."""
+    """The `pr_status` the board shows on a card's PR chip: state, CI, Greptile score and review decision, and the
+    count of colleagues' comments, which the overseer reads (overseer/gates.py `pr_events`)."""
     state = (pr.get("state") or "").lower()
     status = {"state": "draft" if state == "open" and pr.get("isDraft") else state}
     if pr.get("statusCheckRollup"):
@@ -3701,6 +3708,7 @@ def pr_status(pr):
     if score is not None:
         status["greptile"] = score
     status["review"] = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes"}.get(pr.get("reviewDecision"), "waiting")
+    status["comments"] = sum(map(len, _colleague_comments(pr)))  # the overseer wakes when it grows
     return status
 
 

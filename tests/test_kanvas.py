@@ -4969,7 +4969,7 @@ class PrStatusTests(unittest.TestCase):
         return kanvas.pr_status(json.loads(pr_view(**over)[1]))
 
     def test_an_open_pr_with_green_ci_and_a_greptile_score(self):
-        self.assertEqual(self.status(), {"state": "open", "ci": "passed", "greptile": 4, "review": "waiting"})
+        self.assertEqual(self.status(), {"state": "open", "ci": "passed", "greptile": 4, "review": "waiting", "comments": 0})
 
     def test_state_draft_merged_and_closed(self):
         self.assertEqual(self.status(isDraft=True)["state"], "draft")
@@ -4987,6 +4987,19 @@ class PrStatusTests(unittest.TestCase):
         self.assertEqual(self.status(reviewDecision="")["review"], "waiting")
         self.assertNotIn("greptile", self.status(comments=[]))
 
+    def test_comments_count_colleagues_only(self):
+        colleague = {"id": "IC_2", "author": {"login": "sam"}, "body": "why this?"}
+        mine = {"id": "IC_3", "author": {"login": "tom"}, "body": "fixed"}
+        actions = {"id": "IC_4", "author": {"login": "github-actions"}, "body": "build ok"}  # gh drops the [bot]
+        review = {"id": "PRR_2", "author": {"login": "sam"}, "state": "COMMENTED", "body": "x"}
+        # A change request counts too: GitHub leaves reviewDecision empty where reviews are not required.
+        changes = {"id": "PRR_5", "author": {"login": "sam"}, "state": "CHANGES_REQUESTED", "body": "x"}
+        approval = {"id": "PRR_3", "author": {"login": "sam"}, "state": "APPROVED", "body": ""}
+        bot = {"id": "PRR_4", "author": {"login": "dependabot[bot]"}, "state": "COMMENTED", "body": ""}
+        self.assertEqual(self.status()["comments"], 0)  # Greptile's comment and review are not a colleague's
+        self.assertEqual(self.status(comments=[colleague, mine, actions],
+                                     reviews=[review, changes, approval, bot])["comments"], 3)
+
 
 class PrStatusLanderTests(TempBoard):
     """The lander keeps `pr_status` on Doing and Review cards with a PR, and writes the board only when it changes."""
@@ -4998,7 +5011,7 @@ class PrStatusLanderTests(TempBoard):
 
     def test_review_and_doing_cards_get_the_status_and_done_cards_keep_theirs(self):
         kanvas.lander_tick(self.path, FakeRun(**{"gh pr view": pr_view(isDraft=True)}))
-        want = {"state": "draft", "ci": "passed", "greptile": 4, "review": "waiting"}
+        want = {"state": "draft", "ci": "passed", "greptile": 4, "review": "waiting", "comments": 0}
         self.assertEqual(self.get("DV-02")["pr_status"], want)
         self.assertEqual(self.get("DV-03")["pr_status"], want)
         self.assertEqual(self.get("DV-04")["pr_status"], {"state": "open"})
