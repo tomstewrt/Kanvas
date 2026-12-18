@@ -162,16 +162,19 @@ def plan_limit(info):
 
 
 def wake(events):
-    """The message that wakes the overseer for these board events, or None while today's cap holds them back."""
+    """The message that wakes the overseer for these board events, or None while today's cap holds them back.
+    Events held earlier go with it once the cap no longer holds, however it lifted: a Yes, the board, a new day."""
     try:
         over = kanvas.over_cap(board_path, kanvas.load_board(board_path))
     except (OSError, ValueError, kanvas.KanvasError):
         over = False
     if over:
         held.extend(events)
-        publish("held", events=events)
+        if events:
+            publish("held", events=events)
         return None
-    return "Board events:\n" + "\n".join(f"- {e}" for e in events)
+    events, held[:] = held + list(events), []
+    return "Board events:\n" + "\n".join(f"- {e}" for e in events) if events else None
 
 
 def answer_message(item):
@@ -194,11 +197,19 @@ def question_answered(item):
     if not yes:
         return (f"Needs you: the human kept today's spend cap. Start nothing new today. Their reason: "
                 f"{item.get('answer') or 'none given'}")
-    base = kanvas.load_board(board_path).get("daily_cap_usd") or 0
-    spend = kanvas.update_spend(board_path, lambda s: s.update(extra=s.get("extra", 0) + base))
-    events, held[:] = held[:], []
-    return (f"Needs you: the human raised today's spend cap to ${kanvas.daily_cap({'daily_cap_usd': base}, spend):.2f}."
-            + ("" if not events else " Board events held while over the cap:\n" + "\n".join(f"- {e}" for e in events)))
+    if item["input"].get("day") != time.strftime("%Y-%m-%d"):
+        return "Needs you: the human said Yes to raising yesterday's cap after midnight; today starts at zero, so nothing changes."
+    board = kanvas.load_board(board_path)
+    if kanvas.daily_cap(board, {}) is None:
+        return "Needs you: the human said Yes to raising today's cap, but the board has no daily cap now, so nothing stops you."
+    base = board["daily_cap_usd"]
+    try:
+        spend = kanvas.update_spend(board_path, lambda s: s.update(extra=s.get("extra", 0) + base))
+    except (OSError, kanvas.KanvasError) as e:  # the Yes is spent: the human can still raise the cap in the board
+        publish("error", text=f"Could not raise today's cap: {e}")
+        return None
+    # Held board events follow on the next board check, once wake() sees the cap no longer holds.
+    return f"Needs you: the human raised today's spend cap to ${kanvas.daily_cap(board, spend):.2f}."
 
 
 def options(board_dir, budget, settings=None, resume=None):
@@ -291,7 +302,7 @@ async def watch_board(board_path, inbox):
         mtime, events = m, gates.board_events(old, new, me=ME, withdrawn=fresh)
         forget_withdrawn(new)
         old = new
-        text = wake(events) if events else None
+        text = wake(events) if events or held else None  # held events go once the cap lifts
         if text:
             await inbox.put(text)
 

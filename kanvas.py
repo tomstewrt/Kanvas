@@ -3435,7 +3435,7 @@ def update_spend(board, fn, today=None):
 
 def daily_cap(board, spend):
     """Today's cap in USD: the board's `daily_cap_usd` plus what the human added today, or None when the board sets
-    none. The cap is set in the browser only, so the overseer cannot raise its own."""
+    none. The cap is set in the browser only, so the overseer has no command to raise its own."""
     cap = board.get("daily_cap_usd")
     if not isinstance(cap, (int, float)) or isinstance(cap, bool) or cap <= 0:
         return None
@@ -3792,7 +3792,10 @@ def _land(run, path, board, task, pr):
         block = _open_pane(run, task["id"], worktree, ["claude", "-p", "--permission-mode", "auto", prompt])
         if not block:
             return "Fixer not started: Rex did not open a pane.", {}
-        update_spend(path, lambda sp: sp.update(usd=sp["usd"] + FIXER_ESTIMATE_USD))
+        try:
+            update_spend(path, lambda sp: sp.update(usd=sp["usd"] + FIXER_ESTIMATE_USD))
+        except (OSError, KanvasError):
+            pass  # the fixer runs: its note must land, or the next tick starts a second one
         return f"Fixer started for: {'; '.join(t for _, t in events)}, in pane {block}. {keys}", {}
 
     # An approved PR waits for the merge queue, and a posted one for its reviewer: only fix events need the lander.

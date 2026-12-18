@@ -4572,7 +4572,7 @@ function showDialog(dlg) {
   else (dlg.querySelector("input:not([type=checkbox]), textarea, select") || dlg.querySelector("button[value=ok]") || dlg).focus();
 }
 
-// The overseer's daily spend cap. Set here only, never from the CLI, so the overseer cannot raise its own.
+// The overseer's daily spend cap. Set here only, never from the CLI, so the overseer has no command to raise its own.
 async function spendCapDialog() {
   const data = await modal("Daily spend cap", [
     h("p", {}, "The estimated cost of the overseer's turns and its fixers, in US dollars a day. At 80% the overseer messages you; at the cap no agents or fixers start, and Needs you asks whether to raise today's cap."),

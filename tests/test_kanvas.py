@@ -4969,6 +4969,13 @@ class LanderTests(TempBoard):
         self.tick(run)
         self.assertIn(["rex", "block", "call", "-b", "block:1", "program_status"], run.calls)
 
+    def test_a_fixer_whose_spend_cannot_be_saved_still_gets_its_note(self):
+        failing = [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]
+        run = FakeRun(**{"gh pr view": pr_view(statusCheckRollup=failing)})
+        with mock.patch.object(kanvas, "update_spend", side_effect=kanvas.KanvasError("busy")):
+            self.tick(run)
+        self.assertTrue(self.kanvas_notes()[0].startswith("Fixer started"))
+
     def test_a_fixer_adds_its_estimate_to_todays_spend_and_none_starts_over_the_cap(self):
         failing = [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]
         board = self.board()

@@ -352,9 +352,32 @@ class SpendCapTests(unittest.TestCase):
         item = overseer.needs_you.answer(overseer.needs_you.items()[0]["id"], True)
         msg = overseer.answer_message(item)
         self.assertEqual(kanvas.daily_cap(kanvas.load_board(self.board_path), kanvas.spend_today(self.board_path)), 8)
-        self.assertIn("KV-1 moved todo -> doing", msg)
         self.assertNotIn("call again", msg)
+        self.assertEqual(overseer.wake([]), "Board events:\n- KV-1 moved todo -> doing")  # the next tick releases them
         self.assertEqual(overseer.wake(["KV-1 moved doing -> review"]), "Board events:\n- KV-1 moved doing -> review")
+
+    def test_held_events_are_released_when_the_cap_is_raised_in_the_browser(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
+        overseer.wake(["KV-1 moved todo -> doing"])
+        self.assertIsNone(overseer.wake([]))
+        self.write_board(20)
+        self.assertEqual(overseer.wake(["KV-1 asks: which?"]),
+                         "Board events:\n- KV-1 moved todo -> doing\n- KV-1 asks: which?")
+        self.assertIsNone(overseer.wake([]))
+
+    def test_a_yes_after_the_cap_was_cleared_on_the_board_changes_nothing_and_does_not_fail(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
+        overseer.check_spend()
+        self.write_board(None)
+        msg = overseer.answer_message(overseer.needs_you.answer(1, True))
+        self.assertIn("no daily cap", msg)
+        self.assertEqual(kanvas.spend_today(self.board_path)["extra"], 0)
+
+    def test_a_yes_from_yesterday_does_not_raise_todays_cap(self):
+        item, _ = overseer.needs_you.add(overseer.SPEND_CAP, {"day": "2026-12-17", "cap": 4}, "x", "y")
+        msg = overseer.answer_message(overseer.needs_you.answer(item["id"], True))
+        self.assertIn("yesterday", msg)
+        self.assertEqual(kanvas.spend_today(self.board_path)["extra"], 0)
 
     def test_a_raised_cap_asks_again_when_spend_reaches_it(self):
         kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
