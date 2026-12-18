@@ -13,7 +13,9 @@ import kanvas  # noqa: E402
 BOARD = r"\S*kanvas\.json(?![\w.])"
 GATED_COMMANDS = [
     (re.compile(r"\bgh\b.*\bpr\s+merge\b|/pulls/\d+/merge\b|\bmergePullRequest\b"), "merging a PR"),
-    (re.compile(r"/needs-you/\d|/overturn\b"), "answering your own Needs-you queue"),
+    # An HTTP client and an answer route in one command; reading code that names the routes goes ahead.
+    (re.compile(r"^(?=.*(/needs-you/[\d%]|/overturn\b))(?=.*(\b(curl|wget|https?|urllib|requests|fetch)\b))"),
+     "answering your own Needs-you queue"),
     (re.compile(r"\bgit\b.*\bpush\b.*(\s--force|\s-[a-zA-Z]*f[a-zA-Z]*(\s|$)|[\s:]\+\S)"), "a force push"),
     (re.compile(rf">\s*{BOARD}|\bsed\s+-i.*{BOARD}|\b(tee|mv)\b[^|;&]*{BOARD}|\bcp\s+(-\S+\s+)*\S+\s+{BOARD}"
                 rf"|\b(rm|truncate)\b[^|;&]*{BOARD}|\bgit\s+(checkout|restore)\b[^|;&]*{BOARD}"

@@ -40,7 +40,7 @@ ME = "overseer"  # signs its kanvas notes, so its own writes do not wake it
 subscribers = []  # one queue.Queue per open /stream
 needs_you = None  # the saved needs.Queue, opened in main()
 said = {"last": ""}  # the overseer's latest words, the reason a call it then makes is shown with
-mine_withdrawn = set()  # task IDs the overseer withdrew itself, whose removal must not wake it
+mine_withdrawn = {}  # task ID the overseer withdrew itself -> when, so its removal does not wake it
 let_through = {}  # needs.key of a call the hook just let through on a Yes -> when, so an ask rule does not ask again
 spend = {"day": time.strftime("%Y-%m-%d"), "usd": 0.0, "turns": 0}
 
@@ -87,11 +87,11 @@ async def gate_hook(input_data, tool_use_id, context):
     why = gates.needs_you(tool, inp, os.environ.get("OVERSEER_HUMAN_DM"))
     if approved(tool, inp):  # the human said Yes to this very call
         let_through[needs.key(tool, inp)] = time.monotonic()
-        mine_withdrawn.update(gates.withdrawn(tool, inp))
+        mine_withdrawn.update(dict.fromkeys(gates.withdrawn(tool, inp), time.monotonic()))
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                        "permissionDecisionReason": "The human said Yes in Needs you."}}
     if not why:
-        mine_withdrawn.update(gates.withdrawn(tool, inp))  # only a call that goes ahead removes anything
+        mine_withdrawn.update(dict.fromkeys(gates.withdrawn(tool, inp), time.monotonic()))  # only a call that goes ahead
         return {}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                    "permissionDecisionReason": hold_safely(tool, inp, why)}}
@@ -177,6 +177,14 @@ async def turn(client, text):
                     usage=msg.usage, spend_today=round(spend["usd"], 4))
 
 
+def forget_withdrawn(board):
+    """Drops withdrawn IDs once their task is gone (an ID can come back) or after a minute (the withdraw failed)."""
+    ids = {t["id"].upper() for t in board.get("tasks", [])}
+    for id, at in list(mine_withdrawn.items()):
+        if id not in ids or time.monotonic() - at > 60:
+            del mine_withdrawn[id]
+
+
 async def watch_board(board_path, inbox):
     """Wakes the session when the board changes. The board file is the one event source kanvas.py already has."""
     def load():
@@ -193,7 +201,7 @@ async def watch_board(board_path, inbox):
         except (OSError, ValueError):
             continue  # moved away or caught mid-write; the next tick reads it
         mtime, events = m, gates.board_events(old, new, me=ME, withdrawn=mine_withdrawn)
-        mine_withdrawn.clear()  # spent, or the withdraw failed; either way an ID can come back
+        forget_withdrawn(new)
         old = new
         if events:
             await inbox.put("Board events:\n" + "\n".join(f"- {e}" for e in events))

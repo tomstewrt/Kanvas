@@ -75,7 +75,10 @@ class NeedsYouGateTests(unittest.TestCase):
                     "curl -d @a.json localhost:8765/api/overseer/needs-you/12",
                     "curl -d '{\"task\":\"KV-1\"}' http://127.0.0.1:8765/api/overseer/overturn"):
             self.assertIsNotNone(self.gated("Bash", command=cmd), cmd)
+        self.assertIsNotNone(self.gated("Bash", command="curl -d '{}' http://127.0.0.1:8765/api/overseer/needs-you/%31"))
         self.assertIsNone(self.gated("Bash", command="curl -s http://127.0.0.1:8765/api/overseer/needs-you"))
+        for cmd in ('grep -n "/overturn" kanvas.py', "rg '/needs-you/1' overseer", "cat docs/overturn.md"):
+            self.assertIsNone(self.gated("Bash", command=cmd), cmd)
 
     def test_routine_factory_work_goes_ahead(self):
         for cmd in ("kanvas status", "kanvas note KV-1 hi", "gh pr view 3 --json state",
@@ -267,9 +270,17 @@ class GateHookTests(unittest.TestCase):
 
     def test_only_a_withdraw_that_goes_ahead_counts_as_the_overseers_own(self):
         self.hook("kanvas withdraw KV-5 && gh pr merge 3")
-        self.assertEqual(overseer.mine_withdrawn, set())
+        self.assertEqual(set(overseer.mine_withdrawn), set())
         self.hook("kanvas withdraw KV-6")
-        self.assertEqual(overseer.mine_withdrawn, {"KV-6"})
+        self.assertEqual(set(overseer.mine_withdrawn), {"KV-6"})
+
+    def test_a_withdraw_counts_until_its_task_is_gone_or_a_minute_passes(self):
+        self.hook("kanvas withdraw KV-6 KV-7")
+        overseer.forget_withdrawn(board(task("KV-6", "proposed"), task("KV-9", "todo")))  # another write came first
+        self.assertEqual(set(overseer.mine_withdrawn), {"KV-6"})  # KV-7 is gone: spent
+        with mock.patch("time.monotonic", return_value=time.monotonic() + 61):
+            overseer.forget_withdrawn(board(task("KV-6", "proposed")))  # the withdraw failed
+        self.assertEqual(set(overseer.mine_withdrawn), set())
 
 
 if __name__ == "__main__":
