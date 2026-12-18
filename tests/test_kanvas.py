@@ -4992,13 +4992,13 @@ class PrStatusTests(unittest.TestCase):
         mine = {"id": "IC_3", "author": {"login": "tom"}, "body": "fixed"}
         actions = {"id": "IC_4", "author": {"login": "github-actions"}, "body": "build ok"}  # gh drops the [bot]
         review = {"id": "PRR_2", "author": {"login": "sam"}, "state": "COMMENTED", "body": "x"}
-        # A change request and an approval are their own events, not comments.
+        # A change request counts too: GitHub leaves reviewDecision empty where reviews are not required.
         changes = {"id": "PRR_5", "author": {"login": "sam"}, "state": "CHANGES_REQUESTED", "body": "x"}
         approval = {"id": "PRR_3", "author": {"login": "sam"}, "state": "APPROVED", "body": ""}
         bot = {"id": "PRR_4", "author": {"login": "dependabot[bot]"}, "state": "COMMENTED", "body": ""}
         self.assertEqual(self.status()["comments"], 0)  # Greptile's comment and review are not a colleague's
         self.assertEqual(self.status(comments=[colleague, mine, actions],
-                                     reviews=[review, changes, approval, bot])["comments"], 2)
+                                     reviews=[review, changes, approval, bot])["comments"], 3)
 
 
 class PrStatusLanderTests(TempBoard):

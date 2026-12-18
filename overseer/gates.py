@@ -77,7 +77,7 @@ def pr_events(old, new):
         events.append(f"PR CI {new['ci']}")
     # A status written before the lander counted comments has no count to compare with.
     added = new.get("comments", 0) - old["comments"] if "comments" in old else 0
-    if added > 0:
+    if added > 0 and new.get("review") == old.get("review"):  # the review event covers that review
         events.append(f"PR has {added} new comment{'s' if added > 1 else ''}")
     if new.get("state") != old.get("state") and new.get("state") in ("merged", "closed"):
         events.append(f"PR {new['state']}")

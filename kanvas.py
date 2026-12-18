@@ -3698,9 +3698,7 @@ def pr_status(pr):
     if score is not None:
         status["greptile"] = score
     status["review"] = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes"}.get(pr.get("reviewDecision"), "waiting")
-    comments, reviews = _colleague_comments(pr)
-    # The overseer wakes when it grows. A change request is its own event (`review`), so it is not counted.
-    status["comments"] = len(comments) + sum(r.get("state") == "COMMENTED" for r in reviews)
+    status["comments"] = sum(map(len, _colleague_comments(pr)))  # the overseer wakes when it grows
     return status
 
 
