@@ -3,6 +3,7 @@ Run with: python -m unittest discover -s tests -v"""
 
 import asyncio
 import importlib.util
+import json
 import os
 import shutil
 import sys
@@ -20,8 +21,8 @@ import needs  # noqa: E402
 HAS_SDK = importlib.util.find_spec("claude_agent_sdk") is not None  # before the stand-in below hides the answer
 # overseer.py needs the Agent SDK, which the standard-library suite does not install: a stand-in carries the names.
 sdk = types.ModuleType("claude_agent_sdk")
-for name in ("AssistantMessage", "ClaudeAgentOptions", "ClaudeSDKClient", "HookMatcher", "ResultMessage",
-             "SystemMessage", "TextBlock", "ToolUseBlock"):
+for name in ("AssistantMessage", "ClaudeAgentOptions", "ClaudeSDKClient", "HookMatcher", "RateLimitEvent",
+             "ResultMessage", "SystemMessage", "TextBlock", "ToolUseBlock"):
     setattr(sdk, name, type(name, (), {}))
 sdk.PermissionResultAllow = type("PermissionResultAllow", (), {"__init__": lambda self, **kw: None})
 sdk.PermissionResultDeny = type("PermissionResultDeny", (), {"__init__": lambda self, message="": setattr(self, "message", message)})
@@ -31,6 +32,7 @@ if not HAS_SDK:
     sys.modules["claude_agent_sdk"] = sdk
 import claude_agent_sdk as sdk  # noqa: E402  the real SDK when installed, so isinstance checks match overseer.py
 import overseer  # noqa: E402
+import kanvas  # noqa: E402  (gates put the repo root on the path)
 
 
 def board(*tasks):
@@ -399,6 +401,149 @@ class GateHookTests(unittest.TestCase):
         with mock.patch("time.monotonic", return_value=time.monotonic() + 61):
             overseer.forget_withdrawn(board(task("KV-6", "proposed")))  # the withdraw failed
         self.assertEqual(set(overseer.mine_withdrawn), set())
+
+
+class SpendCapTests(unittest.TestCase):
+    """Today's spend against the cap on the board: a DM at 80%, Needs you and held wake-ups at 100%."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp(prefix="kanvas-spend-")
+        self.addCleanup(shutil.rmtree, d)
+        self.board_path = os.path.join(d, "kanvas.json")
+        self.write_board(4)
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(overseer, "board_path", self.board_path).start()
+        mock.patch.object(overseer, "needs_you", needs.Queue(os.path.join(d, "q.json"))).start()
+        mock.patch.object(overseer, "publish", lambda kind, **d: None).start()
+        mock.patch.dict(os.environ, {"OVERSEER_HUMAN_DM": "D0TomDM"}).start()
+        overseer.last_total["usd"] = 0.0
+        overseer.held.clear()
+
+    def write_board(self, cap):
+        b = board(task("KV-1", "todo"))
+        if cap is not None:
+            b["daily_cap_usd"] = cap
+        with open(self.board_path, "w") as f:
+            f.write(kanvas.dumps(kanvas.parse_board(json.dumps(b))))
+
+    def spent(self):
+        return kanvas.spend_today(self.board_path)["usd"]
+
+    def test_each_turn_counts_the_rise_in_the_sessions_running_total(self):
+        overseer.count_turn(0.30)
+        overseer.count_turn(0.50)
+        self.assertAlmostEqual(self.spent(), 0.50)
+
+    def test_a_running_total_that_starts_again_counts_in_full(self):
+        overseer.count_turn(0.50)
+        overseer.count_turn(0.10)  # a restarted sidecar's session counts from zero
+        self.assertAlmostEqual(self.spent(), 0.60)
+
+    def test_at_80_percent_the_overseer_is_told_once_to_dm_the_human(self):
+        self.assertEqual(overseer.check_spend(), [])
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=3.2))
+        [msg] = overseer.check_spend()
+        self.assertIn("D0TomDM", msg)
+        self.assertEqual(overseer.check_spend(), [])
+        self.assertEqual(overseer.needs_you.items(), [])
+
+    def test_at_the_cap_raise_todays_cap_waits_in_needs_you_once(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
+        overseer.check_spend()
+        overseer.check_spend()
+        [item] = overseer.needs_you.items()
+        self.assertEqual((item["tool"], item["status"]), (overseer.SPEND_CAP, "waiting"))
+        self.assertIn("raise today's cap", item["why"])
+
+    def test_without_a_cap_on_the_board_nothing_is_asked(self):
+        self.write_board(None)
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=400.0))
+        self.assertEqual(overseer.check_spend(), [])
+        self.assertEqual(overseer.needs_you.items(), [])
+        self.assertEqual(overseer.wake(["KV-1 moved todo -> doing"]), "Board events:\n- KV-1 moved todo -> doing")
+
+    def test_over_the_cap_board_events_wait_until_the_human_raises_it(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
+        self.assertIsNone(overseer.wake(["KV-1 moved todo -> doing"]))
+        overseer.check_spend()
+        item = overseer.needs_you.answer(overseer.needs_you.items()[0]["id"], True)
+        msg = overseer.answer_message(item)
+        self.assertEqual(kanvas.daily_cap(kanvas.load_board(self.board_path), kanvas.spend_today(self.board_path)), 8)
+        self.assertNotIn("call again", msg)
+        self.assertEqual(overseer.wake([]), "Board events:\n- KV-1 moved todo -> doing")  # the next tick releases them
+        self.assertEqual(overseer.wake(["KV-1 moved doing -> review"]), "Board events:\n- KV-1 moved doing -> review")
+
+    def test_held_events_are_released_when_the_cap_is_raised_in_the_browser(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
+        overseer.wake(["KV-1 moved todo -> doing"])
+        self.assertIsNone(overseer.wake([]))
+        self.write_board(20)
+        self.assertEqual(overseer.wake(["KV-1 asks: which?"]),
+                         "Board events:\n- KV-1 moved todo -> doing\n- KV-1 asks: which?")
+        self.assertIsNone(overseer.wake([]))
+
+    def test_the_board_watch_releases_held_events_when_only_the_spend_changes(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0, asked=4))
+        overseer.wake(["KV-1 moved todo -> doing"])
+        kanvas.update_spend(self.board_path, lambda s: s.update(extra=4.0))  # a Yes: the board file is untouched
+
+        async def one_tick():
+            inbox = asyncio.Queue()
+            watch = asyncio.ensure_future(overseer.watch_board(self.board_path, inbox))
+            try:
+                return await asyncio.wait_for(inbox.get(), 1)
+            finally:
+                watch.cancel()
+        with mock.patch.object(overseer, "POLL", 0.01):
+            self.assertEqual(asyncio.run(one_tick()), "Board events:\n- KV-1 moved todo -> doing")
+
+    def test_a_yes_after_the_cap_was_cleared_on_the_board_changes_nothing_and_does_not_fail(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
+        overseer.check_spend()
+        self.write_board(None)
+        msg = overseer.answer_message(overseer.needs_you.answer(1, True))
+        self.assertIn("no daily cap", msg)
+        self.assertEqual(kanvas.spend_today(self.board_path)["extra"], 0)
+
+    def test_a_stale_yes_after_the_cap_was_raised_on_the_board_adds_nothing(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
+        overseer.check_spend()
+        self.write_board(20)
+        msg = overseer.answer_message(overseer.needs_you.answer(1, True))
+        self.assertIn("already", msg)
+        self.assertEqual(kanvas.spend_today(self.board_path)["extra"], 0)
+
+    def test_a_yes_from_yesterday_does_not_raise_todays_cap(self):
+        item, _ = overseer.needs_you.add(overseer.SPEND_CAP, {"day": "2026-12-17", "cap": 4}, "x", "y")
+        msg = overseer.answer_message(overseer.needs_you.answer(item["id"], True))
+        self.assertIn("yesterday", msg)
+        self.assertEqual(kanvas.spend_today(self.board_path)["extra"], 0)
+
+    def test_a_raised_cap_asks_again_when_spend_reaches_it(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
+        overseer.check_spend()
+        overseer.answer_message(overseer.needs_you.answer(1, True))
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=8.0))
+        overseer.check_spend()
+        self.assertEqual([i["status"] for i in overseer.needs_you.items()], ["ran", "waiting"])
+
+    def test_a_no_keeps_the_cap_and_the_events_held(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
+        overseer.wake(["KV-1 moved todo -> doing"])
+        overseer.check_spend()
+        msg = overseer.answer_message(overseer.needs_you.answer(1, False, "enough today"))
+        self.assertIn("enough today", msg)
+        self.assertEqual(kanvas.spend_today(self.board_path)["extra"], 0)
+        self.assertIsNone(overseer.wake(["KV-1 moved doing -> review"]))
+
+    def test_the_plans_own_limit_waits_in_needs_you_suggesting_an_api_key(self):
+        info = types.SimpleNamespace(status="rejected", rate_limit_type="five_hour", resets_at=1766066400)
+        overseer.plan_limit(info)
+        overseer.plan_limit(info)
+        [item] = overseer.needs_you.items()
+        self.assertIn("API key", item["reason"])
+        overseer.plan_limit(types.SimpleNamespace(status="allowed_warning", rate_limit_type="five_hour", resets_at=1))
+        self.assertEqual(len(overseer.needs_you.items()), 1)
 
 
 if __name__ == "__main__":
