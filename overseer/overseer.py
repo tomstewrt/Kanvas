@@ -77,7 +77,8 @@ def options(board_dir, budget, settings=None, resume=None):
         setting_sources=["user", "project", "local"],
         system_prompt={"type": "preset", "preset": "claude_code",
                        "append": "You are the Kanvas factory overseer, running unattended inside `kanvas serve`. "
-                                 "Messages starting 'Board events:' come from the board, not from the human. "
+                                 "Messages starting 'Board events:' come from the board, not from the human; lines naming a PR come from "
+                                 "the lander's gh polling: react to them and note on the card what you did. "
                                  "Pass -m to every kanvas state change, so your own moves don't wake you. "
                                  "Follow the kanvas-manager skill below.\n\n" + skill},
         hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[gate_hook])]},

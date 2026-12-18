@@ -4987,6 +4987,15 @@ class PrStatusTests(unittest.TestCase):
         self.assertEqual(self.status(reviewDecision="")["review"], "waiting")
         self.assertNotIn("greptile", self.status(comments=[]))
 
+    def test_comments_count_colleagues_only(self):
+        colleague = {"id": "IC_2", "author": {"login": "sam"}, "body": "why this?"}
+        mine = {"id": "IC_3", "author": {"login": "tom"}, "body": "fixed"}
+        review = {"id": "PRR_2", "author": {"login": "sam"}, "state": "CHANGES_REQUESTED", "body": "x"}
+        approval = {"id": "PRR_3", "author": {"login": "sam"}, "state": "APPROVED", "body": ""}
+        bot = {"id": "PRR_4", "author": {"login": "dependabot[bot]"}, "state": "COMMENTED", "body": ""}
+        self.assertNotIn("comments", self.status())  # Greptile's comment and review are not a colleague's
+        self.assertEqual(self.status(comments=[colleague, mine], reviews=[review, approval, bot])["comments"], 2)
+
 
 class PrStatusLanderTests(TempBoard):
     """The lander keeps `pr_status` on Doing and Review cards with a PR, and writes the board only when it changes."""
