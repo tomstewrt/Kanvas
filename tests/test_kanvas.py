@@ -4975,6 +4975,7 @@ class LanderTests(TempBoard):
         with mock.patch.object(kanvas, "update_spend", side_effect=kanvas.KanvasError("busy")):
             self.tick(run)
         self.assertTrue(self.kanvas_notes()[0].startswith("Fixer started"))
+        self.assertIn("could not be added to today's spend", self.kanvas_notes()[0])
 
     def test_a_fixer_adds_its_estimate_to_todays_spend_and_none_starts_over_the_cap(self):
         failing = [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]

@@ -46,7 +46,7 @@ mine_withdrawn = {}  # task ID the overseer withdrew itself -> when, so its remo
 let_through = {}  # needs.key of a call the hook just let through on a Yes -> when, so an ask rule does not ask again
 board_path = None  # the board this overseer runs, set in main()
 last_total = {"usd": 0.0}  # the session's running cost at the last turn, to count each turn's rise
-held = []  # board events that came while today's spend cap was reached, told once the human raises it
+held = []  # board events that came while today's spend cap was reached, told once the cap no longer holds
 WARN_AT = 0.8  # share of today's cap at which the overseer DMs the human
 # Needs-you items that ask the human a question, rather than hold one of the overseer's calls.
 SPEND_CAP, PLAN_LIMIT = "spend_cap", "plan_limit"
@@ -203,12 +203,15 @@ def question_answered(item):
     if kanvas.daily_cap(board, {}) is None:
         return "Needs you: the human said Yes to raising today's cap, but the board has no daily cap now, so nothing stops you."
     base = board["daily_cap_usd"]
+    spend = kanvas.spend_today(board_path)
+    if spend["usd"] < kanvas.daily_cap(board, spend):
+        return f"Needs you: the human said Yes, but today's cap is already ${kanvas.daily_cap(board, spend):.2f}, above spend."
     try:
         spend = kanvas.update_spend(board_path, lambda s: s.update(extra=s.get("extra", 0) + base))
     except (OSError, kanvas.KanvasError) as e:  # the Yes is spent: the human can still raise the cap in the board
         publish("error", text=f"Could not raise today's cap: {e}")
         return None
-    # Held board events follow on the next board check, once wake() sees the cap no longer holds.
+    # Held board events follow within a board check, once wake() sees the cap no longer holds.
     return f"Needs you: the human raised today's spend cap to ${kanvas.daily_cap(board, spend):.2f}."
 
 
@@ -291,6 +294,10 @@ async def watch_board(board_path, inbox):
                 await inbox.put(text)
         except Exception as e:  # a busy or damaged ledger must not stop the board watch
             publish("error", text=f"Spend check failed: {type(e).__name__}: {e}")
+        # A Yes or a new day lifts the cap without touching the board file, so held events are checked every tick.
+        text = wake([]) if held else None
+        if text:
+            await inbox.put(text)
         try:
             m = os.stat(board_path).st_mtime_ns
             if m == mtime:
@@ -302,7 +309,7 @@ async def watch_board(board_path, inbox):
         mtime, events = m, gates.board_events(old, new, me=ME, withdrawn=fresh)
         forget_withdrawn(new)
         old = new
-        text = wake(events) if events or held else None  # held events go once the cap lifts
+        text = wake(events) if events else None
         if text:
             await inbox.put(text)
 

@@ -3792,11 +3792,12 @@ def _land(run, path, board, task, pr):
         block = _open_pane(run, task["id"], worktree, ["claude", "-p", "--permission-mode", "auto", prompt])
         if not block:
             return "Fixer not started: Rex did not open a pane.", {}
+        unsaved = ""
         try:
             update_spend(path, lambda sp: sp.update(usd=sp["usd"] + FIXER_ESTIMATE_USD))
-        except (OSError, KanvasError):
-            pass  # the fixer runs: its note must land, or the next tick starts a second one
-        return f"Fixer started for: {'; '.join(t for _, t in events)}, in pane {block}. {keys}", {}
+        except (OSError, KanvasError):  # the fixer runs: its note must land, or the next tick starts a second one
+            unsaved = " Its cost estimate could not be added to today's spend."
+        return f"Fixer started for: {'; '.join(t for _, t in events)}, in pane {block}.{unsaved} {keys}", {}
 
     # An approved PR waits for the merge queue, and a posted one for its reviewer: only fix events need the lander.
     if approved or any(n.get("text", "").startswith("Posting to") for n in _factory_notes(task)):

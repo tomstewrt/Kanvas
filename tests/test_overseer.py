@@ -365,12 +365,35 @@ class SpendCapTests(unittest.TestCase):
                          "Board events:\n- KV-1 moved todo -> doing\n- KV-1 asks: which?")
         self.assertIsNone(overseer.wake([]))
 
+    def test_the_board_watch_releases_held_events_when_only_the_spend_changes(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0, asked=4))
+        overseer.wake(["KV-1 moved todo -> doing"])
+        kanvas.update_spend(self.board_path, lambda s: s.update(extra=4.0))  # a Yes: the board file is untouched
+
+        async def one_tick():
+            inbox = asyncio.Queue()
+            watch = asyncio.ensure_future(overseer.watch_board(self.board_path, inbox))
+            try:
+                return await asyncio.wait_for(inbox.get(), 1)
+            finally:
+                watch.cancel()
+        with mock.patch.object(overseer, "POLL", 0.01):
+            self.assertEqual(asyncio.run(one_tick()), "Board events:\n- KV-1 moved todo -> doing")
+
     def test_a_yes_after_the_cap_was_cleared_on_the_board_changes_nothing_and_does_not_fail(self):
         kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
         overseer.check_spend()
         self.write_board(None)
         msg = overseer.answer_message(overseer.needs_you.answer(1, True))
         self.assertIn("no daily cap", msg)
+        self.assertEqual(kanvas.spend_today(self.board_path)["extra"], 0)
+
+    def test_a_stale_yes_after_the_cap_was_raised_on_the_board_adds_nothing(self):
+        kanvas.update_spend(self.board_path, lambda s: s.update(usd=4.0))
+        overseer.check_spend()
+        self.write_board(20)
+        msg = overseer.answer_message(overseer.needs_you.answer(1, True))
+        self.assertIn("already", msg)
         self.assertEqual(kanvas.spend_today(self.board_path)["extra"], 0)
 
     def test_a_yes_from_yesterday_does_not_raise_todays_cap(self):
