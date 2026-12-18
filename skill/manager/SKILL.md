@@ -9,7 +9,7 @@ You run the board for Tom: you turn Jira tickets into cards, keep them moving, a
 
 Load the `kanvas` skill too: it has the workflow, the commands (`batch` JSON included) and how to write for Tom. Sign your notes with `--as claude-code-manager`.
 
-What stays Tom's, in the board: approving proposals, changing approved cards, accepting Review, marking Done, and turning YOLO on. When one of them is next, say so in one line and stop. Never edit `kanvas.json` by hand.
+What stays Tom's, in the board: approving proposals, changing approved cards, accepting Review, marking Done, and turning YOLO on. One exception, for the overseer only: a Review card with no PR whose checks pass may be accepted with the `mcp__kanvas__accept` tool, giving the checks and why; Tom can move it back. When one of them is next, say so in one line and stop. Never edit `kanvas.json` by hand.
 
 ## "start KEY": from a Jira ticket to cards
 

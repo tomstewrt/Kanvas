@@ -2,7 +2,9 @@
 Run with: python -m unittest discover -s tests -v"""
 
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,6 +60,29 @@ class NeedsYouGateTests(unittest.TestCase):
                     "kanvas status > /tmp/o; cat kanvas.json", "cp kanvas.json /tmp/backup.json"):
             self.assertIsNone(self.gated("Bash", command=cmd), cmd)
         self.assertIsNone(self.gated("Read", file_path="/x/kanvas.json"))
+
+
+class AcceptToolTests(unittest.TestCase):
+    """The overseer's accept tool: Done for a no-PR Review card, a readable refusal otherwise."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        self.path = os.path.join(d, "kanvas.json")
+        b = board(task("DV-01", "review"), dict(task("DV-02", "review"), pr="https://github.com/o/r/pull/1"))
+        with open(self.path, "w") as f:
+            f.write(gates.kanvas.dumps(b))
+
+    def test_it_accepts_and_says_so(self):
+        text, failed = gates.accept(self.path, {"id": "DV-01", "checks": "unittest green", "why": "matches the desc"})
+        self.assertFalse(failed)
+        self.assertIn("DV-01", text)
+        self.assertEqual(gates.kanvas.find_task(gates.kanvas.load_board(self.path), "DV-01")["state"], "done")
+
+    def test_a_refusal_comes_back_as_an_error_the_overseer_can_read(self):
+        text, failed = gates.accept(self.path, {"id": "DV-02", "checks": "green", "why": "done"})
+        self.assertTrue(failed)
+        self.assertIn("PR", text)
 
 
 class BoardEventTests(unittest.TestCase):

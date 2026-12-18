@@ -61,3 +61,12 @@ def board_events(old, new, me=None):
             events.append(f"{id} asks: {kanvas.question_text(q)}")
     events += [f"{id} removed" for id in before if id not in after]
     return events
+
+
+def accept(board_path, args):
+    """The overseer's accept tool: (reply text, failed). A refusal is text the overseer reads, not a crash."""
+    try:
+        tid = kanvas.overseer_accept(board_path, args.get("id", ""), args.get("checks"), args.get("why"))
+    except kanvas.KanvasError as e:
+        return str(e), True
+    return f"{tid} is Done, with a note giving the checks and why; the human can move it back.", False
