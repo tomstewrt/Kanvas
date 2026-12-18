@@ -95,7 +95,7 @@ class BoardEventTests(unittest.TestCase):
 
     def test_pr_approval_ci_result_comments_and_merge_are_events(self):
         url = "https://github.com/o/r/pull/7"
-        base = {"state": "open", "ci": "pending", "review": "waiting"}
+        base = {"state": "open", "ci": "pending", "review": "waiting", "comments": 0}
         self.assertEqual(self.pr_events(base, {**base, "review": "approved"}), [f"A-1 PR approved: {url}"])
         self.assertEqual(self.pr_events(base, {**base, "review": "changes"}), [f"A-1 PR changes requested: {url}"])
         self.assertEqual(self.pr_events(base, {**base, "ci": "failed"}), [f"A-1 PR CI failed: {url}"])
@@ -115,6 +115,16 @@ class BoardEventTests(unittest.TestCase):
     def test_a_pr_first_read_wakes_nothing(self):
         # The lander's first read, and its read after `kanvas link` relinks the PR, are not news.
         self.assertEqual(self.pr_events(None, {"state": "open", "review": "approved"}), [])
+
+    def test_a_status_from_before_comments_were_counted_reports_no_old_comments(self):
+        old = {"state": "open", "review": "waiting"}  # written by a lander that did not count comments
+        self.assertEqual(self.pr_events(old, {**old, "comments": 3}), [])
+
+    def test_a_relinked_pr_is_not_compared_with_the_old_one(self):
+        old, new = task("A-1", "review"), task("A-1", "review")
+        old.update(pr="u/5", pr_status={"state": "open", "review": "waiting", "comments": 0})
+        new.update(pr="u/8", pr_status={"state": "merged", "review": "approved", "comments": 2})
+        self.assertEqual(gates.board_events(board(old), board(new)), [])
 
     def test_a_pr_event_wakes_it_even_beside_its_own_note(self):
         mine = [{"by": "overseer", "text": "Checked"}]

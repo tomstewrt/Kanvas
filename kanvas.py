@@ -3640,8 +3640,9 @@ def _greptile(pr):
 def _colleague_comments(pr):
     """Comments and commenting reviews left by people other than the PR's author and the bots, oldest first."""
     me = (pr.get("author") or {}).get("login")
+    # shortcut: gh gives bots a plain login (github-actions, greptile-apps); add one here when it shows up.
     by_colleague = lambda x: ((x.get("author") or {}).get("login") not in (me, None)
-                              and not any(b in x["author"]["login"] for b in ("greptile", "[bot]")))
+                              and not any(b in x["author"]["login"] for b in ("greptile", "[bot]", "github-actions")))
     reviews = [r for r in pr.get("reviews") or [] if r.get("state") in ("COMMENTED", "CHANGES_REQUESTED")]
     return [c for c in pr.get("comments") or [] if by_colleague(c)], [r for r in reviews if by_colleague(r)]
 
@@ -3697,9 +3698,9 @@ def pr_status(pr):
     if score is not None:
         status["greptile"] = score
     status["review"] = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes"}.get(pr.get("reviewDecision"), "waiting")
-    comments = sum(map(len, _colleague_comments(pr)))
-    if comments:
-        status["comments"] = comments  # the overseer wakes when it grows
+    comments, reviews = _colleague_comments(pr)
+    # The overseer wakes when it grows. A change request is its own event (`review`), so it is not counted.
+    status["comments"] = len(comments) + sum(r.get("state") == "COMMENTED" for r in reviews)
     return status
 
 

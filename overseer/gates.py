@@ -49,7 +49,7 @@ def board_events(old, new, me=None):
     for id, t in after.items():
         was = before.get(id)
         notes = t.get("notes") or []
-        if was:  # PR events come from the lander, never from the overseer, so its own note does not hide them
+        if was and was.get("pr") == t.get("pr"):  # PR events come from the lander, never from the overseer, so its own note does not hide them
             events += [f"{id} {e}: {t.get('pr')}" for e in pr_events(was.get("pr_status"), t.get("pr_status"))]
         if me and was and len(notes) > len(was.get("notes") or []) and notes[-1].get("by") == me:
             continue
@@ -75,7 +75,8 @@ def pr_events(old, new):
         events.append("PR approved" if new["review"] == "approved" else "PR changes requested")
     if new.get("ci") != old.get("ci") and new.get("ci") in ("failed", "passed"):
         events.append(f"PR CI {new['ci']}")
-    added = (new.get("comments") or 0) - (old.get("comments") or 0)
+    # A status written before the lander counted comments has no count to compare with.
+    added = new.get("comments", 0) - old["comments"] if "comments" in old else 0
     if added > 0:
         events.append(f"PR has {added} new comment{'s' if added > 1 else ''}")
     if new.get("state") != old.get("state") and new.get("state") in ("merged", "closed"):
