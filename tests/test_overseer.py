@@ -1,16 +1,36 @@
 """Tests for the overseer spike's pure parts: which tool calls wait for the human, and which board changes wake it.
 Run with: python -m unittest discover -s tests -v"""
 
+import asyncio
 import importlib.util
 import os
 import shutil
 import sys
 import tempfile
+import time
+import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "overseer"))
 import gates  # noqa: E402
+import needs  # noqa: E402
+
+HAS_SDK = importlib.util.find_spec("claude_agent_sdk") is not None  # before the stand-in below hides the answer
+# overseer.py needs the Agent SDK, which the standard-library suite does not install: a stand-in carries the names.
+sdk = types.ModuleType("claude_agent_sdk")
+for name in ("AssistantMessage", "ClaudeAgentOptions", "ClaudeSDKClient", "HookMatcher", "ResultMessage",
+             "SystemMessage", "TextBlock", "ToolUseBlock"):
+    setattr(sdk, name, type(name, (), {}))
+sdk.PermissionResultAllow = type("PermissionResultAllow", (), {"__init__": lambda self, **kw: None})
+sdk.PermissionResultDeny = type("PermissionResultDeny", (), {"__init__": lambda self, message="": setattr(self, "message", message)})
+sdk.tool = lambda *args: (lambda handler: handler)
+sdk.create_sdk_mcp_server = lambda **kw: kw
+if not HAS_SDK:
+    sys.modules["claude_agent_sdk"] = sdk
+import claude_agent_sdk as sdk  # noqa: E402  the real SDK when installed, so isinstance checks match overseer.py
+import overseer  # noqa: E402
 
 
 def board(*tasks):
@@ -55,6 +75,18 @@ class NeedsYouGateTests(unittest.TestCase):
                     "git checkout -- kanvas.json", "git restore kanvas.json"):
             self.assertIsNotNone(self.gated("Bash", command=cmd), cmd)
 
+    def test_answering_its_own_needs_you_queue_waits_for_the_human(self):
+        # The overseer runs on this computer, so the local endpoints alone cannot tell its Yes from the human's.
+        for cmd in ("curl -X POST -H 'Content-Type: application/json' -d '{\"answer\":\"yes\"}' http://127.0.0.1:8788/needs-you/1",
+                    "curl -d @a.json localhost:8765/api/overseer/needs-you/12",
+                    "curl -d '{\"task\":\"KV-1\"}' http://127.0.0.1:8765/api/overseer/overturn"):
+            self.assertIsNotNone(self.gated("Bash", command=cmd), cmd)
+        self.assertIsNotNone(self.gated("Bash", command="curl -d '{}' http://127.0.0.1:8765/api/overseer/needs-you/%31"))
+        self.assertIsNotNone(self.gated("Bash", command="curl -X POST -d '{\"answer\":\"yes\"}' \\\n  http://127.0.0.1:8788/needs-you/1"))
+        self.assertIsNone(self.gated("Bash", command="curl -s http://127.0.0.1:8765/api/overseer/needs-you"))
+        for cmd in ('grep -n "/overturn" kanvas.py', "rg '/needs-you/1' overseer", "cat docs/overturn.md"):
+            self.assertIsNone(self.gated("Bash", command=cmd), cmd)
+
     def test_routine_factory_work_goes_ahead(self):
         for cmd in ("kanvas status", "kanvas note KV-1 hi", "gh pr view 3 --json state",
                     "gh pr edit 3 --add-label queue", "rex window list", "git push origin fix-f",
@@ -91,10 +123,9 @@ class AcceptToolTests(unittest.TestCase):
         self.assertIn("PR", text)
 
 
-@unittest.skipUnless(importlib.util.find_spec("claude_agent_sdk"), "needs claude-agent-sdk")
+@unittest.skipUnless(HAS_SDK, "needs claude-agent-sdk")
 class OverseerOptionsTests(unittest.TestCase):
     def test_the_accept_tool_is_served_under_the_name_it_is_allowed_by(self):
-        import overseer
         opts = overseer.options("/b/kanvas.json", 1.0)
         server, tool = overseer.ACCEPT.split("__")[1:]
         self.assertIn(overseer.ACCEPT, opts.allowed_tools)
@@ -140,9 +171,173 @@ class BoardEventTests(unittest.TestCase):
         new = board(task("A-1", "todo", [mine]))
         self.assertEqual(gates.board_events(old, new, me="overseer"), ["A-1 moved doing -> todo"])
 
+    def test_a_task_the_overseer_withdrew_does_not_wake_it(self):
+        old = board(task("A-1", "proposed"), task("A-2", "proposed"))
+        self.assertEqual(gates.board_events(old, board(), me="overseer", withdrawn={"A-1"}), ["A-2 removed"])
+        self.assertEqual(gates.board_events(board(task("a-3", "proposed")), board(), withdrawn={"A-3"}), [])
+
+    def test_withdrawn_reads_the_ids_from_the_overseers_kanvas_command(self):
+        self.assertEqual(gates.withdrawn("Bash", {"command": "kanvas withdraw KV-3 KV-4 --as overseer"}), {"KV-3", "KV-4"})
+        self.assertEqual(gates.withdrawn("Bash", {"command": "kanvas withdraw kv-5"}), {"KV-5"})
+        self.assertEqual(gates.withdrawn("Bash", {"command": "python3 kanvas.py --board b.json withdraw KV-6"}), {"KV-6"})
+        self.assertEqual(gates.withdrawn("Bash", {"command": "kanvas status"}), set())
+        self.assertEqual(gates.withdrawn("Read", {"file_path": "kanvas withdraw KV-3"}), set())
+
     def test_an_unchanged_board_wakes_nothing(self):
         b = board(task("A-1", "todo", [{"by": "human", "text": "ok"}]))
         self.assertEqual(gates.board_events(b, b), [])
+
+
+class NeedsYouQueueTests(unittest.TestCase):
+    """The saved Needs-you queue: a gated call waits there until the human says Yes, which lets it through once."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="kanvas-needs-")
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.path = os.path.join(self.dir, "needs-you.json")
+        self.q = needs.Queue(self.path)
+
+    def post(self, q=None):
+        return (q or self.q).add("mcp__slack__slack_send_message", {"channel_id": "C1", "text": "PR 3"},
+                                 "posting in Slack beyond your DM", "Ready for review, CI green")
+
+    def test_an_item_carries_a_recommendation_and_a_reason(self):
+        item, new = self.post()
+        self.assertTrue(new)
+        self.assertEqual((item["id"], item["status"], item["recommend"], item["reason"]),
+                         (1, "waiting", "yes", "Ready for review, CI green"))
+        self.assertEqual(item["why"], "posting in Slack beyond your DM")
+
+    def test_a_retried_call_does_not_queue_again(self):
+        first, _ = self.post()
+        again, new = self.q.add("mcp__slack__slack_send_message", {"text": "PR 3", "channel_id": "C1"}, "x", "y")
+        self.assertFalse(new)
+        self.assertEqual(again["id"], first["id"])
+        self.assertEqual(len(self.q.items()), 1)
+
+    def test_yes_lets_the_same_call_through_once(self):
+        item, _ = self.post()
+        self.assertFalse(self.q.take("mcp__slack__slack_send_message", {"channel_id": "C1", "text": "PR 3"}))
+        self.q.answer(item["id"], True, "go")
+        self.assertTrue(self.q.take("mcp__slack__slack_send_message", {"text": "PR 3", "channel_id": "C1"}))
+        self.assertFalse(self.q.take("mcp__slack__slack_send_message", {"channel_id": "C1", "text": "PR 3"}))
+        self.assertEqual(self.q.items()[0]["status"], "ran")
+
+    def test_a_bash_call_is_the_same_call_whatever_its_description(self):
+        item, _ = self.q.add("Bash", {"command": "gh pr merge 3", "description": "Merge it"}, "merging a PR", "")
+        self.assertFalse(self.q.add("Bash", {"command": "gh pr merge 3", "description": "Merge PR 3"}, "", "")[1])
+        self.q.answer(item["id"], True)
+        self.assertTrue(self.q.take("Bash", {"command": "gh pr merge 3", "description": "Again", "timeout": 60000}))
+
+    def test_no_refuses_with_the_humans_reason(self):
+        item, _ = self.post()
+        answered = self.q.answer(item["id"], False, "not before the demo")
+        self.assertEqual((answered["status"], answered["answer"]), ("refused", "not before the demo"))
+        self.assertFalse(self.q.take("mcp__slack__slack_send_message", {"channel_id": "C1", "text": "PR 3"}))
+        _, new = self.post()
+        self.assertTrue(new)  # asking again after a No is a new item
+
+    def test_only_a_waiting_item_takes_an_answer(self):
+        item, _ = self.post()
+        self.q.answer(item["id"], False, "no")
+        with self.assertRaises(ValueError):
+            self.q.answer(item["id"], True, "")
+        with self.assertRaises(KeyError):
+            self.q.answer(99, True, "")
+
+    def test_the_queue_survives_a_restart(self):
+        item, _ = self.post()
+        self.q.answer(item["id"], True, "")
+        _, _ = self.q.add("Bash", {"command": "gh pr merge 3"}, "merging a PR", "")
+        again = needs.Queue(self.path)
+        self.assertEqual([i["status"] for i in again.items()], ["approved", "waiting"])
+        self.assertTrue(again.take("mcp__slack__slack_send_message", {"channel_id": "C1", "text": "PR 3"}))
+        self.assertEqual(again.add("Bash", {"command": "x"}, "", "")[0]["id"], 3)
+        self.assertEqual([i["status"] for i in needs.Queue(self.path).items()], ["ran", "waiting", "waiting"])
+
+    def test_approved_lists_calls_yet_to_run(self):
+        item, _ = self.post()
+        self.q.answer(item["id"], True, "")
+        self.assertEqual([i["id"] for i in self.q.approved()], [item["id"]])
+
+    def test_a_yes_lapses_after_an_hour(self):
+        item, _ = self.post()
+        self.q.answer(item["id"], True)
+        with mock.patch("time.time", return_value=time.time() + needs.APPROVAL_TTL + 1):
+            self.assertEqual(self.q.approved(), [])
+            self.assertFalse(self.q.take("mcp__slack__slack_send_message", {"channel_id": "C1", "text": "PR 3"}))
+            self.assertEqual(self.q.items()[0]["status"], "expired")
+            self.assertTrue(self.post()[1])  # asking again is a new item
+
+    def test_a_damaged_file_starts_an_empty_queue(self):
+        for bad in ("{not json", '{"items": 5}', '{"items": [{}]}', '{"items": [{"id": 1, "status": "waiting"}]}'):
+            with open(self.path, "w") as f:
+                f.write(bad)
+            self.assertEqual(needs.Queue(self.path).items(), [], bad)
+            self.assertTrue(os.path.exists(self.path + ".bad"))
+
+
+class GateHookTests(unittest.TestCase):
+    """The sidecar's hooks: a gated call is refused and queued, the human's Yes lets it through once, and a failure
+    to save the queue still refuses it."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp(prefix="kanvas-hook-")
+        self.addCleanup(shutil.rmtree, d)
+        self.path = os.path.join(d, "q.json")
+        overseer.needs_you = needs.Queue(self.path)
+        overseer.said["last"] = ""
+        overseer.mine_withdrawn.clear()
+        overseer.published = []
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(overseer, "publish", lambda kind, **d: None).start()
+
+    def hook(self, command, description=None):
+        inp = {"command": command}
+        if description:
+            inp["description"] = description
+        out = asyncio.run(overseer.gate_hook({"tool_name": "Bash", "tool_input": inp}, None, None))
+        return (out.get("hookSpecificOutput") or {}).get("permissionDecision", "go")
+
+    def test_a_held_call_runs_once_after_yes(self):
+        self.assertEqual(self.hook("gh pr merge 3", "Merge PR 3"), "deny")
+        item = overseer.needs_you.items()[0]
+        self.assertEqual((item["status"], item["reason"]), ("waiting", "Merge PR 3"))
+        overseer.needs_you.answer(item["id"], True)
+        self.assertEqual(self.hook("gh pr merge 3"), "allow")
+        self.assertEqual(self.hook("gh pr merge 3"), "deny")
+
+    def test_a_queue_that_cannot_be_saved_still_refuses(self):
+        with mock.patch.object(needs.Queue, "_save", side_effect=OSError("disk full")):
+            self.assertEqual(self.hook("gh pr merge 3"), "deny")
+
+    def test_an_approved_permission_ask_is_not_asked_again(self):
+        ask = asyncio.run(overseer.ask_tom("Bash", {"command": "date"}, None))
+        self.assertIsInstance(ask, sdk.PermissionResultDeny)
+        overseer.needs_you.answer(overseer.needs_you.items()[0]["id"], True)
+        self.assertEqual(self.hook("date"), "allow")  # the hook spends the Yes ...
+        ok = asyncio.run(overseer.ask_tom("Bash", {"command": "date"}, None))  # ... and the ask rule still fires
+        self.assertIsInstance(ok, sdk.PermissionResultAllow)
+        self.assertEqual(len(overseer.needs_you.items()), 1)
+
+    def test_the_reason_is_this_turns_words_not_an_older_turn(self):
+        overseer.said["last"] = "Old thought\nI will tidy the board"
+        self.hook("gh pr merge 4")
+        self.assertEqual(overseer.needs_you.items()[0]["reason"], "I will tidy the board")
+
+    def test_only_a_withdraw_that_goes_ahead_counts_as_the_overseers_own(self):
+        self.hook("kanvas withdraw KV-5 && gh pr merge 3")
+        self.assertEqual(set(overseer.mine_withdrawn), set())
+        self.hook("kanvas withdraw KV-6")
+        self.assertEqual(set(overseer.mine_withdrawn), {"KV-6"})
+
+    def test_a_withdraw_counts_until_its_task_is_gone_or_a_minute_passes(self):
+        self.hook("kanvas withdraw KV-6 KV-7")
+        overseer.forget_withdrawn(board(task("KV-6", "proposed"), task("KV-9", "todo")))  # another write came first
+        self.assertEqual(set(overseer.mine_withdrawn), {"KV-6"})  # KV-7 is gone: spent
+        with mock.patch("time.monotonic", return_value=time.monotonic() + 61):
+            overseer.forget_withdrawn(board(task("KV-6", "proposed")))  # the withdraw failed
+        self.assertEqual(set(overseer.mine_withdrawn), set())
 
 
 if __name__ == "__main__":

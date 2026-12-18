@@ -2724,15 +2724,16 @@ class BoardHandler(BaseHTTPRequestHandler):
             return self._error(403, "Only the computer running Kanvas can talk to the overseer")
         return overseer.port
 
-    def _overseer_chat(self):
+    def _overseer_call(self, path, post):
+        """Passes a JSON request to the sidecar and its answer back: chat, and the Needs-you queue."""
         port = self._overseer_port()
         if port is None:
             return
-        text = self._read_json()
-        if text is None:
+        text = self._read_json() if post else None
+        if post and text is None:
             return
-        req = urllib.request.Request(f"http://127.0.0.1:{port}/chat", text.encode("utf-8"),
-                                     {"Content-Type": "application/json"})
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", text.encode("utf-8") if post else None,
+                                     {"Content-Type": "application/json"} if post else {})
         try:
             with LOCAL.open(req, timeout=10) as r:
                 return self._send(r.status, r.read())
@@ -2779,6 +2780,8 @@ class BoardHandler(BaseHTTPRequestHandler):
             return self._send(200, page("Kanvas", body), "text/html; charset=utf-8")
         if parts == ["api", "overseer", "stream"]:
             return self._overseer_stream()
+        if parts == ["api", "overseer", "needs-you"]:
+            return self._overseer_call("/needs-you", post=False)
         if parts == ["api", "boards"]:
             info = {"kanvas": VERSION, "boards": self._board_list(), "manage": self._may_manage()}
             return self._send(200, json.dumps(info, ensure_ascii=False).encode("utf-8"))
@@ -2861,8 +2864,10 @@ class BoardHandler(BaseHTTPRequestHandler):
         if not self._host_allowed():
             return self._error(403, "Host not allowed")
         parts = self._route()
-        if parts == ["api", "overseer", "chat"]:
-            return self._overseer_chat()
+        if parts in (["api", "overseer", "chat"], ["api", "overseer", "overturn"]):
+            return self._overseer_call("/" + parts[2], post=True)
+        if parts[:3] == ["api", "overseer", "needs-you"] and len(parts) == 4 and parts[3].isdigit():
+            return self._overseer_call("/needs-you/" + parts[3], post=True)
         if parts[1:] == ["api", "files"] and self.server.board_path(parts[0]) is not None:
             return self._upload_image(self.server.board_path(parts[0]))
         if parts[1:] == ["api", "phone"] and self.server.board_path(parts[0]) is not None:
@@ -3390,6 +3395,11 @@ def overseer_state(board):
     """Where the overseer of this board keeps today's conversation, one file per board."""
     key = hashlib.sha256(os.path.abspath(board).encode("utf-8")).hexdigest()[:16]
     return os.path.join(os.path.dirname(state_file()), f"overseer-{key}.json")
+
+
+def overseer_needs_you(board):
+    """The board's saved Needs-you queue, apart from its conversation, which is dropped when it cannot resume."""
+    return overseer_state(board)[:-len(".json")] + "-needs-you.json"
 
 
 def start_overseer(board):
