@@ -2,6 +2,7 @@
 Run with: python -m unittest discover -s tests -v"""
 
 import asyncio
+import importlib.util
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ sys.path.insert(0, os.path.join(ROOT, "overseer"))
 import gates  # noqa: E402
 import needs  # noqa: E402
 
+HAS_SDK = importlib.util.find_spec("claude_agent_sdk") is not None  # before the stand-in below hides the answer
 # overseer.py needs the Agent SDK, which the standard-library suite does not install: a stand-in carries the names.
 sdk = types.ModuleType("claude_agent_sdk")
 for name in ("AssistantMessage", "ClaudeAgentOptions", "ClaudeSDKClient", "HookMatcher", "RateLimitEvent",
@@ -24,7 +26,11 @@ for name in ("AssistantMessage", "ClaudeAgentOptions", "ClaudeSDKClient", "HookM
     setattr(sdk, name, type(name, (), {}))
 sdk.PermissionResultAllow = type("PermissionResultAllow", (), {"__init__": lambda self, **kw: None})
 sdk.PermissionResultDeny = type("PermissionResultDeny", (), {"__init__": lambda self, message="": setattr(self, "message", message)})
-sys.modules.setdefault("claude_agent_sdk", sdk)
+sdk.tool = lambda *args: (lambda handler: handler)
+sdk.create_sdk_mcp_server = lambda **kw: kw
+if not HAS_SDK:
+    sys.modules["claude_agent_sdk"] = sdk
+import claude_agent_sdk as sdk  # noqa: E402  the real SDK when installed, so isinstance checks match overseer.py
 import overseer  # noqa: E402
 import kanvas  # noqa: E402  (gates put the repo root on the path)
 
@@ -91,7 +97,57 @@ class NeedsYouGateTests(unittest.TestCase):
         self.assertIsNone(self.gated("Read", file_path="/x/kanvas.json"))
 
 
+class AcceptToolTests(unittest.TestCase):
+    """The overseer's accept tool: Done for a no-PR Review card, a readable refusal otherwise."""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        self.path = os.path.join(d, "kanvas.json")
+        b = board(task("DV-01", "review"), dict(task("DV-02", "review"), pr="https://github.com/o/r/pull/1"))
+        with open(self.path, "w") as f:
+            f.write(gates.kanvas.dumps(b))
+
+    def test_it_accepts_and_says_so(self):
+        text, failed = gates.accept(self.path, {"id": "DV-01", "checks": "unittest green", "why": "matches the desc"})
+        self.assertFalse(failed)
+        self.assertIn("DV-01", text)
+        self.assertEqual(gates.kanvas.find_task(gates.kanvas.load_board(self.path), "DV-01")["state"], "done")
+
+    def test_a_refusal_comes_back_as_an_error_the_overseer_can_read(self):
+        text, failed = gates.accept(self.path, {"id": "DV-02", "checks": "green", "why": "done"})
+        self.assertTrue(failed)
+        self.assertIn("PR", text)
+
+    def test_checks_that_are_not_text_still_come_back_as_a_readable_refusal_or_accept(self):
+        text, failed = gates.accept(self.path, {"id": "DV-02", "checks": ["unittest"], "why": 5})
+        self.assertTrue(failed)
+        self.assertIn("PR", text)
+
+
+@unittest.skipUnless(HAS_SDK, "needs claude-agent-sdk")
+class OverseerOptionsTests(unittest.TestCase):
+    def test_the_accept_tool_is_served_under_the_name_it_is_allowed_by(self):
+        opts = overseer.options("/b/kanvas.json", 1.0)
+        server, tool = overseer.ACCEPT.split("__")[1:]
+        self.assertIn(overseer.ACCEPT, opts.allowed_tools)
+        self.assertEqual(opts.mcp_servers[server]["name"], server)
+        self.assertEqual(tool, "accept")
+
+
 class BoardEventTests(unittest.TestCase):
+    def test_the_lander_moving_a_card_wakes_it_even_after_an_older_overseer_note(self):
+        mine = {"by": "overseer", "text": "Checked the handover"}
+        merged = {"by": "kanvas", "text": "Merged: https://github.com/o/r/pull/1"}
+        old = board(task("A-1", "review", [mine]))
+        new = board(task("A-1", "done", [mine, merged]))
+        self.assertEqual(gates.board_events(old, new, me="overseer"), ["A-1 moved review -> done"])
+
+    def test_its_own_accept_does_not_wake_it_when_the_jira_step_notes_a_failure_after_it(self):
+        notes = [{"by": "overseer", "text": "Accepted by the overseer"}, {"by": "kanvas", "text": "Jira DV-1 did not follow"}]
+        new = board(task("A-1", "done", notes))
+        self.assertEqual(gates.board_events(board(task("A-1", "review")), new, me="overseer"), [])
+
     def test_a_state_change_is_an_event(self):
         events = gates.board_events(board(task("A-1", "todo")), board(task("A-1", "doing")))
         self.assertEqual(events, ["A-1 moved todo -> doing"])

@@ -65,7 +65,10 @@ def board_events(old, new, me=None, withdrawn=()):
         notes = t.get("notes") or []
         if was and was.get("pr") == t.get("pr"):  # PR events come from the lander, never from the overseer, so its own note does not hide them
             events += [f"{id} {e}: {t.get('pr')}" for e in pr_events(was.get("pr_status"), t.get("pr_status"))]
-        if me and was and len(notes) > len(was.get("notes") or []) and notes[-1].get("by") == me:
+        # A note Kanvas adds after the overseer's own (a failed Jira step) still leaves the change the overseer's.
+        added = notes[len(was.get("notes") or []):] if was else []
+        last = next((n for n in reversed(added) if n.get("by") != kanvas.FACTORY), {})
+        if me and last.get("by") == me:
             continue
         if was is None:
             events.append(f"{id} added as {t['state']}")
@@ -77,6 +80,15 @@ def board_events(old, new, me=None, withdrawn=()):
             events.append(f"{id} asks: {kanvas.question_text(q)}")
     events += [f"{id} removed" for id in before if id not in after and id.upper() not in withdrawn]
     return events
+
+
+def accept(board_path, args):
+    """The overseer's accept tool: (reply text, failed). A refusal is text the overseer reads, not a crash."""
+    try:
+        tid = kanvas.overseer_accept(board_path, args.get("id", ""), args.get("checks"), args.get("why"))
+    except kanvas.KanvasError as e:
+        return str(e), True
+    return f"{tid} is Done, with a note giving the checks and why; the human can move it back.", False
 
 
 def pr_events(old, new):

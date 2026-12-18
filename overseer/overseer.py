@@ -27,7 +27,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, PermissionResultAllow,
-                              PermissionResultDeny, RateLimitEvent, ResultMessage, SystemMessage, TextBlock, ToolUseBlock)
+                              PermissionResultDeny, RateLimitEvent, ResultMessage, SystemMessage, TextBlock, ToolUseBlock,
+                              create_sdk_mcp_server, tool)
 
 import gates
 import needs
@@ -37,7 +38,8 @@ kanvas = gates.kanvas
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.join(os.path.dirname(HERE), "skill", "manager", "SKILL.md")
 POLL = 2  # seconds between board checks
-ME = "overseer"  # signs its kanvas notes, so its own writes do not wake it
+ME = gates.kanvas.OVERSEER  # signs its kanvas notes, so its own writes do not wake it
+ACCEPT = "mcp__kanvas__accept"
 
 subscribers = []  # one queue.Queue per open /stream
 needs_you = None  # the saved needs.Queue, opened in main()
@@ -215,11 +217,23 @@ def question_answered(item):
     return f"Needs you: the human raised today's spend cap to ${kanvas.daily_cap(board, spend):.2f}."
 
 
-def options(board_dir, budget, settings=None, resume=None):
+def accept_server(board_path):
+    """The overseer's own way to Done, in this process: dev agents only have the kanvas CLI, which has none."""
+    @tool("accept", "Accept a Review card with no PR whose checks passed: it goes Done with a note giving the checks "
+                    "and why, which the human can overturn. Cards with a PR go Done when the PR merges.",
+          {"id": str, "checks": str, "why": str})
+    async def accept(args):
+        # In a thread: Done moves the card's Jira ticket through acli, which can take minutes and would stall the loop.
+        text, failed = await asyncio.to_thread(gates.accept, board_path, args)
+        return {"content": [{"type": "text", "text": text}], "is_error": failed}
+    return create_sdk_mcp_server(name="kanvas", tools=[accept])
+
+
+def options(board_path, budget, settings=None, resume=None):
     with open(SKILL, encoding="utf-8") as f:
         skill = f.read()
     return ClaudeAgentOptions(
-        cwd=board_dir,
+        cwd=os.path.dirname(board_path),
         # The user's own settings: the same permission rules, auto mode, hooks, MCP servers and memory as a terminal.
         setting_sources=["user", "project", "local"],
         system_prompt={"type": "preset", "preset": "claude_code",
@@ -228,9 +242,13 @@ def options(board_dir, budget, settings=None, resume=None):
                                  "the lander's gh polling. The lander already starts a fixer for failing CI, conflicts and review comments, "
                                  "and queues approved PRs: never fix or merge a PR yourself; note on the card what you did about it. "
                                  "Pass -m to every kanvas state change, so your own moves don't wake you. "
+                                 f"Accept a Review card with no PR, once its checks pass, with the {ACCEPT} tool; "
+                                 "every other Done and accept stays the human's. "
                                  "Follow the kanvas-manager skill below.\n\n" + skill},
         hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[gate_hook])]},
         can_use_tool=ask_tom,
+        mcp_servers={"kanvas": accept_server(board_path)},
+        allowed_tools=[ACCEPT],  # else the permission ask goes to ask_tom, which denies it
         settings=settings,
         env={"KANVAS_AGENT": ME},
         max_budget_usd=budget,
@@ -239,7 +257,7 @@ def options(board_dir, budget, settings=None, resume=None):
 
 
 async def run_session(board_path, inbox, budget, settings=None, resume=None):
-    async with ClaudeSDKClient(options=options(os.path.dirname(board_path), budget, settings, resume)) as client:
+    async with ClaudeSDKClient(options=options(board_path, budget, settings, resume)) as client:
         while True:
             text = await inbox.get()
             publish("input", text=text)

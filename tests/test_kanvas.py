@@ -5072,6 +5072,41 @@ class PrStatusTests(unittest.TestCase):
                                      reviews=[review, changes, approval, bot])["comments"], 3)
 
 
+class OverseerAcceptTests(TempBoard):
+    """The overseer accepts no-PR Review cards whose checks passed: Done, with a note saying why. Agents can't."""
+
+    def initial_board(self):
+        return {"kanvas": 1, "title": "Test", "groups": [{"id": "DV", "name": "Development"}],
+                "tasks": [task("DV-01", "review", "DV"), task("DV-02", "review", "DV", pr=PR),
+                          task("DV-03", "doing", "DV")]}
+
+    def test_a_no_pr_review_card_goes_done_with_a_signed_note_giving_the_checks_and_why(self):
+        kanvas.overseer_accept(self.path, "dv-01", "python -m unittest: 12 passed", "Docs-only change, matches the desc")
+        t = self.get("DV-01")
+        self.assertEqual(t["state"], "done")
+        note = t["notes"][-1]
+        self.assertEqual(note["by"], "overseer")
+        for part in ("python -m unittest: 12 passed", "Docs-only change, matches the desc", "back"):
+            self.assertIn(part, note["text"])
+
+    def test_it_refuses_a_card_with_a_pr_or_not_in_review_and_leaves_the_board_alone(self):
+        before = self.raw()
+        for tid in ("DV-02", "DV-03", "DV-09"):
+            with self.assertRaises(kanvas.KanvasError):
+                kanvas.overseer_accept(self.path, tid, "all green", "fine")
+        self.assertEqual(self.raw(), before)
+
+    def test_it_refuses_without_checks(self):
+        with self.assertRaises(kanvas.KanvasError):
+            kanvas.overseer_accept(self.path, "DV-01", " ", "fine")
+        self.assertEqual(self.get("DV-01")["state"], "review")
+
+    def test_a_dev_agent_has_no_command_to_accept_even_signed_as_the_overseer(self):
+        for args in (("accept", "DV-01"), ("done", "DV-01")):
+            self.fails(*args, env={"KANVAS_AGENT": "overseer"})
+        self.assertEqual(self.get("DV-01")["state"], "review")
+
+
 class PrStatusLanderTests(TempBoard):
     """The lander keeps `pr_status` on Doing and Review cards with a PR, and writes the board only when it changes."""
 

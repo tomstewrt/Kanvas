@@ -3874,6 +3874,36 @@ def lander_tick(path, run=run_command):
 
 
 # ---------------------------------------------------------------------------
+# Overseer accept: the one non-human way to Done for a card without a PR
+# ---------------------------------------------------------------------------
+
+OVERSEER = "overseer"  # signs the overseer's notes, as overseer/overseer.py does
+
+
+def overseer_accept(path, tid, checks, why):
+    """Moves a Review card with no PR to Done for the overseer, with a note giving the checks that passed and why,
+    so the human can move it back. Like the lander, only code calls it (the overseer's in-process tool): no CLI
+    command reaches it. shortcut: any process of this user could import kanvas and call it, as with the lander;
+    a real boundary needs the overseer to run as its own OS user."""
+    checks, why = str(checks or "").strip(), str(why or "").strip()  # the model may send a list or a number
+    if not checks or not why:
+        raise KanvasError("Accepting needs the checks that passed and why the work is done")
+
+    def op(board):
+        t = find_task(board, tid)
+        if t["state"] != "review":
+            raise KanvasError(f"{t['id']} is in {t['state']}; the overseer accepts Review cards only")
+        if t.get("pr"):
+            raise KanvasError(f"{t['id']} has a PR; it goes Done when the PR merges")
+        t["state"] = "done"  # mutate makes the Jira ticket follow
+        add_note(t, f"Accepted by the overseer: {why}\nChecks passed: {checks}\n"
+                    "Not right? Move it back to Review or To do in the board, with a note saying why.", OVERSEER)
+        return t["id"]
+
+    return mutate(path, op)
+
+
+# ---------------------------------------------------------------------------
 # Background service: Kanvas starts when you log in
 # ---------------------------------------------------------------------------
 
