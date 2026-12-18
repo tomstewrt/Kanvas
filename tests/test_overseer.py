@@ -121,9 +121,17 @@ class BoardEventTests(unittest.TestCase):
         self.assertEqual(self.pr_events(old, {**old, "comments": 3}), [])
 
     def test_a_change_request_is_one_event_not_also_a_new_comment(self):
+        url = "https://github.com/o/r/pull/7"
         base = {"state": "open", "review": "waiting", "comments": 1}
         self.assertEqual(self.pr_events(base, {**base, "review": "changes", "comments": 2}),
-                         ["A-1 PR changes requested: https://github.com/o/r/pull/7"])
+                         [f"A-1 PR changes requested: {url}"])
+        # Comments that come with it, with an approval or with a review going back to waiting still count.
+        self.assertEqual(self.pr_events(base, {**base, "review": "changes", "comments": 3}),
+                         [f"A-1 PR changes requested: {url}", f"A-1 PR has 1 new comment: {url}"])
+        self.assertEqual(self.pr_events(base, {**base, "review": "approved", "comments": 2}),
+                         [f"A-1 PR approved: {url}", f"A-1 PR has 1 new comment: {url}"])
+        self.assertEqual(self.pr_events({**base, "review": "changes"}, {**base, "comments": 2}),
+                         [f"A-1 PR has 1 new comment: {url}"])
 
     def test_a_relinked_pr_is_not_compared_with_the_old_one(self):
         old, new = task("A-1", "review"), task("A-1", "review")
