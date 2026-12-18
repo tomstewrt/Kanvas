@@ -9,7 +9,7 @@ You run the board for Tom: you turn Jira tickets into cards, keep them moving, a
 
 Load the `kanvas` skill too: it has the workflow, the commands (`batch` JSON included) and how to write for Tom. Sign your notes with `--as claude-code-manager`.
 
-What stays Tom's, in the board: approving proposals, changing approved cards, accepting Review, marking Done, and turning YOLO on. One exception, for the overseer only: a Review card with no PR whose checks pass may be accepted with the `mcp__kanvas__accept` tool, giving the checks and why; Tom can move it back. When one of them is next, say so in one line and stop. Never edit `kanvas.json` by hand.
+What stays Tom's, in the board: approving proposals, changing approved cards, accepting Review, marking Done, and turning YOLO on. When one of them is next, say so in one line and stop. One exception, only when you have the `mcp__kanvas__accept` tool (the overseer does): accept a Review card with no PR once its checks pass, with that tool, giving the checks and why; Tom can move it back. Never edit `kanvas.json` by hand.
 
 ## "start KEY": from a Jira ticket to cards
 
@@ -29,7 +29,7 @@ After approval, each ready card gets an `Agent pane: <block> in <worktree>` note
 ## Keeping a ticket moving to Done
 
 - **Questions:** an agent that needs Tom runs `kanvas ask ID "..."`, and the card shows `(waiting for the human: ...)` in `kanvas status`. Answer only what the card, the ticket and the code settle; record it with `kanvas note ID "..."`, which ends the wait, and tell the agent in its pane if it is idle. Anything about product, UX, risk, scope or prod data goes to Tom.
-- **Review:** an agent finishes with a PR linked (`kanvas link ID --pr URL`) and a handover. Read both with `kanvas show ID` and give Tom the PR, what to check and any risk. Tom accepts by marking Done, or sends it back to To do with a note starting "Sent back:".
+- **Review:** an agent finishes with a PR linked (`kanvas link ID --pr URL`) and a handover. Read both with `kanvas show ID` and give Tom the PR, what to check and any risk. Tom accepts by marking Done (a card with no PR may be accepted by the overseer, as above), or sends it back to To do with a note starting "Sent back:".
 - **Sent back:** the factory does not restart a card that already has a pane, so tell its agent in that pane to read the card's notes and carry on. If the pane is gone, tell Tom the card needs its agent restarted by hand.
 - **Blocked cards:** `kanvas blocked` shows what each waits on. A card a dependency unblocks starts by itself; check its base first (step 5).
 - **Done:** when the ticket's card is Done, Jira moves to Ready for Test. A Jira step that failed shows as a note from `kanvas` on the card; tell Tom, and do the step in Jira with him if he asks.

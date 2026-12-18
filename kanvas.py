@@ -3808,7 +3808,7 @@ def overseer_accept(path, tid, checks, why):
     so the human can move it back. Like the lander, only code calls it (the overseer's in-process tool): no CLI
     command reaches it. shortcut: any process of this user could import kanvas and call it, as with the lander;
     a real boundary needs the overseer to run as its own OS user."""
-    checks, why = (checks or "").strip(), (why or "").strip()
+    checks, why = str(checks or "").strip(), str(why or "").strip()  # the model may send a list or a number
     if not checks or not why:
         raise KanvasError("Accepting needs the checks that passed and why the work is done")
 

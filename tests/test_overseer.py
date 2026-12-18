@@ -1,6 +1,7 @@
 """Tests for the overseer spike's pure parts: which tool calls wait for the human, and which board changes wake it.
 Run with: python -m unittest discover -s tests -v"""
 
+import importlib.util
 import os
 import shutil
 import sys
@@ -84,8 +85,36 @@ class AcceptToolTests(unittest.TestCase):
         self.assertTrue(failed)
         self.assertIn("PR", text)
 
+    def test_checks_that_are_not_text_still_come_back_as_a_readable_refusal_or_accept(self):
+        text, failed = gates.accept(self.path, {"id": "DV-02", "checks": ["unittest"], "why": 5})
+        self.assertTrue(failed)
+        self.assertIn("PR", text)
+
+
+@unittest.skipUnless(importlib.util.find_spec("claude_agent_sdk"), "needs claude-agent-sdk")
+class OverseerOptionsTests(unittest.TestCase):
+    def test_the_accept_tool_is_served_under_the_name_it_is_allowed_by(self):
+        import overseer
+        opts = overseer.options("/b/kanvas.json", 1.0)
+        server, tool = overseer.ACCEPT.split("__")[1:]
+        self.assertIn(overseer.ACCEPT, opts.allowed_tools)
+        self.assertEqual(opts.mcp_servers[server]["name"], server)
+        self.assertEqual(tool, "accept")
+
 
 class BoardEventTests(unittest.TestCase):
+    def test_the_lander_moving_a_card_wakes_it_even_after_an_older_overseer_note(self):
+        mine = {"by": "overseer", "text": "Checked the handover"}
+        merged = {"by": "kanvas", "text": "Merged: https://github.com/o/r/pull/1"}
+        old = board(task("A-1", "review", [mine]))
+        new = board(task("A-1", "done", [mine, merged]))
+        self.assertEqual(gates.board_events(old, new, me="overseer"), ["A-1 moved review -> done"])
+
+    def test_its_own_accept_does_not_wake_it_when_the_jira_step_notes_a_failure_after_it(self):
+        notes = [{"by": "overseer", "text": "Accepted by the overseer"}, {"by": "kanvas", "text": "Jira DV-1 did not follow"}]
+        new = board(task("A-1", "done", notes))
+        self.assertEqual(gates.board_events(board(task("A-1", "review")), new, me="overseer"), [])
+
     def test_a_state_change_is_an_event(self):
         events = gates.board_events(board(task("A-1", "todo")), board(task("A-1", "doing")))
         self.assertEqual(events, ["A-1 moved todo -> doing"])

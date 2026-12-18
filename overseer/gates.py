@@ -49,7 +49,10 @@ def board_events(old, new, me=None):
     for id, t in after.items():
         was = before.get(id)
         notes = t.get("notes") or []
-        if me and was and len(notes) > len(was.get("notes") or []) and notes[-1].get("by") == me:
+        # A note Kanvas adds after the overseer's own (a failed Jira step) still leaves the change the overseer's.
+        added = notes[len(was.get("notes") or []):] if was else []
+        last = next((n for n in reversed(added) if n.get("by") != kanvas.FACTORY), {})
+        if me and last.get("by") == me:
             continue
         if was is None:
             events.append(f"{id} added as {t['state']}")

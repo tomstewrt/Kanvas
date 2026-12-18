@@ -76,7 +76,8 @@ def accept_server(board_path):
                     "and why, which the human can overturn. Cards with a PR go Done when the PR merges.",
           {"id": str, "checks": str, "why": str})
     async def accept(args):
-        text, failed = gates.accept(board_path, args)
+        # In a thread: Done moves the card's Jira ticket through acli, which can take minutes and would stall the loop.
+        text, failed = await asyncio.to_thread(gates.accept, board_path, args)
         return {"content": [{"type": "text", "text": text}], "is_error": failed}
     return create_sdk_mcp_server(name="kanvas", tools=[accept])
 
