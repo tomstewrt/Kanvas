@@ -200,7 +200,8 @@ async def watch_board(board_path, inbox):
             new = load()
         except (OSError, ValueError):
             continue  # moved away or caught mid-write; the next tick reads it
-        mtime, events = m, gates.board_events(old, new, me=ME, withdrawn=mine_withdrawn)
+        fresh = {id for id, at in mine_withdrawn.items() if time.monotonic() - at <= 60}  # a failed withdraw lapses
+        mtime, events = m, gates.board_events(old, new, me=ME, withdrawn=fresh)
         forget_withdrawn(new)
         old = new
         if events:

@@ -76,6 +76,7 @@ class NeedsYouGateTests(unittest.TestCase):
                     "curl -d '{\"task\":\"KV-1\"}' http://127.0.0.1:8765/api/overseer/overturn"):
             self.assertIsNotNone(self.gated("Bash", command=cmd), cmd)
         self.assertIsNotNone(self.gated("Bash", command="curl -d '{}' http://127.0.0.1:8765/api/overseer/needs-you/%31"))
+        self.assertIsNotNone(self.gated("Bash", command="curl -X POST -d '{\"answer\":\"yes\"}' \\\n  http://127.0.0.1:8788/needs-you/1"))
         self.assertIsNone(self.gated("Bash", command="curl -s http://127.0.0.1:8765/api/overseer/needs-you"))
         for cmd in ('grep -n "/overturn" kanvas.py', "rg '/needs-you/1' overseer", "cat docs/overturn.md"):
             self.assertIsNone(self.gated("Bash", command=cmd), cmd)
